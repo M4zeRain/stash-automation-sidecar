@@ -1,0 +1,244 @@
+"""Read media and manage only SRTs published by the subtitle worker."""
+
+from contextlib import contextmanager
+from hashlib import sha256
+import os
+from pathlib import Path
+import stat
+from typing import NamedTuple
+from uuid import uuid4
+
+
+CAPTION_EXTENSIONS = {'.srt', '.vtt', '.ass', '.ssa', '.sub', '.idx', '.sup', '.smi', '.ttml'}
+VIDEO_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.m4v', '.mpg', '.mpeg', '.ts', '.flv'}
+
+
+class MediaUnavailable(OSError):
+    pass
+
+
+class Output(NamedTuple):
+    caption_path: str
+    video_path: str
+    signature: str
+    staging_name: str
+    device: str
+    inode: str
+    mtime: str
+    digest: str
+
+
+OUTPUT_FIELDS = ', '.join(Output._fields)
+
+
+class Media:
+    def __init__(self, roots, sentinel):
+        self.roots = roots
+        self.sentinel = sentinel
+
+    def available(self):
+        return self.sentinel.is_file() and all(root.is_dir() for root in self.roots)
+
+    @contextmanager
+    def directory(self, parent):
+        if not self.available() or not any(parent == root or root in parent.parents for root in self.roots):
+            raise MediaUnavailable(f'Media directory outside available watched volumes: {parent}')
+        if parent.resolve(strict=True) != parent:
+            raise MediaUnavailable(f'Media directory contains a symlink: {parent}')
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            self.check_directory(parent, fd)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def check_directory(self, parent, fd):
+        if (not self.available() or parent.resolve(strict=True) != parent
+                or not os.path.samestat(parent.stat(), os.fstat(fd))):
+            raise MediaUnavailable(f'Media volume or directory changed: {parent}')
+
+
+def signature(fd, name):
+    try:
+        source = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(source.st_mode) or not source.st_size:
+        raise MediaUnavailable(f'Media is not a nonempty regular file: {name}')
+
+    return file_signature(source)
+
+
+def file_signature(source):
+    return ':'.join(str(value) for value in (
+        source.st_dev, source.st_ino, source.st_size, source.st_mtime_ns, source.st_ctime_ns,
+    ))
+
+
+@contextmanager
+def source_file(fd, name, expected_signature):
+    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        if file_signature(os.fstat(source)) != expected_signature:
+            raise MediaUnavailable(f'Media changed before opening: {name}')
+        yield source
+    finally:
+        os.close(source)
+
+
+def existing_caption(fd, video):
+    stem = video.stem.casefold()
+    entries = [Path(name) for name in os.listdir(fd)]
+    longer_stems = {entry.stem.casefold() for entry in entries if entry.suffix.casefold() in VIDEO_EXTENSIONS
+                    and entry.stem.casefold().startswith(stem + '.')}
+    for candidate in entries:
+        caption_stem = candidate.stem.casefold()
+        if candidate.suffix.casefold() in CAPTION_EXTENSIONS and (
+            caption_stem == stem or caption_stem.startswith(stem + '.')
+        ) and not any(caption_stem == other or caption_stem.startswith(other + '.') for other in longer_stems):
+            return True
+    return False
+
+
+def owned(fd, name, output):
+    try:
+        file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    with os.fdopen(file_fd, 'rb') as stream:
+        actual = os.fstat(stream.fileno())
+        if not same_output(actual, output) or str(actual.st_mtime_ns) != output.mtime:
+            return False
+        return sha256(stream.read(4 * 1024 * 1024 + 1)).hexdigest() == output.digest
+
+
+def same_output(actual, output):
+    return stat.S_ISREG(actual.st_mode) and str(actual.st_dev) == output.device and str(actual.st_ino) == output.inode
+
+
+def stage(db, media, fd, video, expected_signature, payload):
+    media.check_directory(video.parent, fd)
+    if signature(fd, video.name) != expected_signature or existing_caption(fd, video):
+        return None
+    target = video.with_suffix('.en.srt')
+    staging_name = f'.stash-subtitle-{uuid4().hex}.tmp'
+    output = Output(str(target), str(video), expected_signature, staging_name, '', '', '', sha256(payload).hexdigest())
+    with db:
+        db.execute(f'INSERT OR REPLACE INTO subtitle_outputs({OUTPUT_FIELDS}, payload) VALUES (?,?,?,?,?,?,?,?,?)',
+                   (*output, payload))
+    return output
+
+
+def materialize(db, fd, output):
+    payload, = db.execute('SELECT payload FROM subtitle_outputs WHERE caption_path=?', (output.caption_path,)).fetchone()
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        stage_fd = os.open(output.staging_name, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=fd)
+        created = True
+    except FileExistsError:
+        stage_fd = os.open(output.staging_name, flags, dir_fd=fd)
+        created = False
+    with os.fdopen(stage_fd, 'wb') as stream:
+        actual = os.fstat(stream.fileno())
+        # A reserved name can exist before its inode is recorded if the worker crashed at open().
+        recoverable = not output.inode and stat.S_ISREG(actual.st_mode) and actual.st_nlink == 1 and actual.st_uid == os.geteuid()
+        if not created and (actual.st_nlink != 1 or not (same_output(actual, output) or recoverable)):
+            raise MediaUnavailable(f'Subtitle staging file changed: {output.staging_name}')
+        output = output._replace(device=str(actual.st_dev), inode=str(actual.st_ino))
+        with db:
+            db.execute('UPDATE subtitle_outputs SET device=?, inode=? WHERE caption_path=?',
+                       (output.device, output.inode, output.caption_path))
+        stream.truncate(0)
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+        output = output._replace(mtime=str(os.fstat(stream.fileno()).st_mtime_ns))
+    os.fsync(fd)
+    with db:
+        db.execute('UPDATE subtitle_outputs SET mtime=? WHERE caption_path=?', (output.mtime, output.caption_path))
+    return output
+
+
+def publish(db, media, output):
+    """Publish or recover the output without replacing any directory entry."""
+    video = Path(output.video_path)
+    caption = Path(output.caption_path)
+    with media.directory(video.parent) as fd:
+        published = owned(fd, caption.name, output)
+        if not published and signature(fd, video.name) == output.signature and not existing_caption(fd, video):
+            media.check_directory(video.parent, fd)
+            if not owned(fd, output.staging_name, output):
+                output = materialize(db, fd, output)
+            media.check_directory(video.parent, fd)
+            try:
+                if signature(fd, video.name) == output.signature and not existing_caption(fd, video):
+                    os.link(output.staging_name, caption.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            published = owned(fd, caption.name, output)
+        try:
+            staging_stat = os.stat(output.staging_name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            staging_stat = None
+        if staging_stat and same_output(staging_stat, output):
+            media.check_directory(video.parent, fd)
+            os.unlink(output.staging_name, dir_fd=fd)
+            os.fsync(fd)
+        with db:
+            if published:
+                db.execute('UPDATE subtitle_outputs SET published=1, scan_pending=1, payload=NULL WHERE caption_path=?',
+                           (str(caption),))
+            else:
+                db.execute('DELETE FROM subtitle_outputs WHERE caption_path=? AND published=0', (str(caption),))
+    return published
+
+
+def mark_cleanup_due(db, path, *, directory=False):
+    with db:
+        if directory:
+            prefix = path.rstrip('/') + '/'
+            db.execute('UPDATE subtitle_outputs SET checked_at=0 WHERE substr(video_path, 1, ?)=?', (len(prefix), prefix))
+        else:
+            db.execute('UPDATE subtitle_outputs SET checked_at=0 WHERE video_path=?', (path,))
+
+
+def cleanup(db, media, output, missing_since, *, now, grace):
+    """Remove an owned, unedited SRT only when it is the folder's sole entry."""
+    video = Path(output.video_path)
+    caption = Path(output.caption_path)
+    remove_record = False
+    try:
+        with media.directory(video.parent) as fd:
+            entries = os.listdir(fd)
+            if caption.name not in entries:
+                remove_record = True
+            elif video.name in entries:
+                missing_since = None
+            elif missing_since is None:
+                missing_since = now
+            elif now - missing_since >= grace and entries == [caption.name] and owned(fd, caption.name, output):
+                media.check_directory(video.parent, fd)
+                if os.listdir(fd) == [caption.name] and owned(fd, caption.name, output):
+                    os.unlink(caption.name, dir_fd=fd)
+                    remove_record = True
+                    if video.parent not in media.roots:
+                        try:
+                            with media.directory(video.parent.parent) as grandparent:
+                                media.check_directory(video.parent, fd)
+                                os.rmdir(video.parent.name, dir_fd=grandparent)
+                        except OSError:
+                            pass
+    except FileNotFoundError:
+        if not media.available():
+            raise MediaUnavailable('Media volume disappeared during subtitle cleanup')
+        remove_record = True
+
+    with db:
+        if remove_record:
+            db.execute('DELETE FROM subtitle_outputs WHERE caption_path=?', (str(caption),))
+        else:
+            db.execute('UPDATE subtitle_outputs SET checked_at=?, missing_since=? WHERE caption_path=?',
+                       (now, missing_since, str(caption)))
+    return remove_record

@@ -1,0 +1,32 @@
+# Python caches and packaging output
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local credentials
+.env
+.env.*
+!.env.example
+secrets/
+*.secret
+
+# Runtime state, logs, and old backup copies
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.log
+*.bak
+
+# Operating system files
+.DS_Store
+Thumbs.db

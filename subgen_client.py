@@ -1,0 +1,215 @@
+"""Subgen uploads, temporary audio extraction, and host admission checks."""
+
+import json
+import math
+import re
+import subprocess
+from uuid import uuid4
+
+import requests
+
+
+MAX_SRT_BYTES = 4 * 1024 * 1024
+DETECT_TIMEOUT = 650
+EXTRACT_TIMEOUT = 900
+SRT_TIME = r'(\d{2,}):([0-5]\d):([0-5]\d),(\d{3})'
+SRT_RANGE = re.compile(SRT_TIME + r'\s+-->\s+' + SRT_TIME)
+
+
+class SubgenError(RuntimeError):
+    pass
+
+
+class SubgenTimeout(SubgenError):
+    pass
+
+
+class NoSpeech(SubgenError):
+    pass
+
+
+class Admission:
+    def __init__(self, http, meminfo, pressure, llama_props, sleeping_gib, loaded_gib, full_avg60):
+        self.http = http
+        self.meminfo = meminfo
+        self.pressure = pressure
+        self.llama_props = llama_props
+        self.sleeping_gib = sleeping_gib
+        self.loaded_gib = loaded_gib
+        self.full_avg60 = full_avg60
+
+    def deferred(self):
+        loaded = False
+        if self.llama_props:
+            try:
+                reply = self.http.get(self.llama_props, timeout=(2, 2), allow_redirects=False)
+                loaded = reply.status_code == 200 and reply.json().get('is_sleeping') is False
+            except (requests.RequestException, ValueError, AttributeError):
+                pass
+        try:
+            available = re.search(r'^MemAvailable:\s+(\d+)\s+kB\s*$', self.meminfo.read_text(), re.M)
+            pressure = re.search(r'^full\s+.*\bavg60=(\d+(?:\.\d+)?)\b', self.pressure.read_text(), re.M)
+        except (OSError, UnicodeError):
+            return 'host memory metrics unavailable'
+        if not available or not pressure:
+            return 'host memory metrics unavailable'
+        required = self.loaded_gib if loaded else self.sleeping_gib
+        if int(available[1]) < required * 1024 * 1024:
+            return f'available host memory below {required:g} GiB'
+        if float(pressure[1]) > self.full_avg60:
+            return f'memory PSI full avg60 above {self.full_avg60:g}%'
+        return None
+
+
+class Upload:
+    """Stream one multipart audio file with a known Content-Length."""
+
+    def __init__(self, stream, filename, content_type, size):
+        self.boundary = uuid4().hex
+        self.stream = stream
+        self.prefix = (f'--{self.boundary}\r\n'
+                       f'Content-Disposition: form-data; name="audio_file"; filename="{filename}"\r\n'
+                       f'Content-Type: {content_type}\r\n\r\n').encode('ascii')
+        self.suffix = f'\r\n--{self.boundary}--\r\n'.encode('ascii')
+        self.size = size
+
+    def __len__(self):
+        return len(self.prefix) + self.size + len(self.suffix)
+
+    def __iter__(self):
+        yield self.prefix
+        yield from iter(lambda: self.stream.read(64 * 1024), b'')
+        yield self.suffix
+
+
+class Subgen:
+    def __init__(self, http, url, asr_timeout):
+        self.http = http
+        self.url = url.rstrip('/')
+        self.asr_timeout = asr_timeout
+
+    def _upload(self, endpoint, path, parameters, timeout, content_type):
+        try:
+            with path.open('rb') as audio:
+                request = Upload(audio, path.name, content_type, path.stat().st_size)
+                with self.http.post(self.url + endpoint, params=parameters, data=request,
+                                    headers={'Content-Type': f'multipart/form-data; boundary={request.boundary}'},
+                                    timeout=(5, timeout), allow_redirects=False, stream=True) as response:
+                    if response.status_code != 200:
+                        raise SubgenError(f'Subgen {endpoint} returned HTTP {response.status_code}')
+                    body = bytearray()
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        body.extend(chunk)
+                        if len(body) > MAX_SRT_BYTES:
+                            raise SubgenError('Subgen response exceeded the size limit')
+                    return response.headers.get('Content-Type', ''), bytes(body)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            raise SubgenTimeout(f'Subgen {endpoint} connection interrupted') from exc
+
+    def detect(self, sample):
+        _, body = self._upload('/detect-language', sample, {'detect_lang_offset': 0, 'detect_lang_length': 30},
+                               DETECT_TIMEOUT, 'audio/wav')
+        try:
+            data = json.loads(body)
+            language = data.get('language_code', '')
+            if not data.get('status') and language != 'und' and re.fullmatch('[a-z]{2,3}', language):
+                return language
+        except (ValueError, AttributeError, TypeError):
+            pass
+        raise SubgenError('Subgen did not identify a spoken language')
+
+    def english(self, audio, language):
+        parameters = {'task': 'transcribe' if language == 'en' else 'translate', 'language': language, 'output': 'srt'}
+        content_type, body = self._upload('/asr', audio, parameters, self.asr_timeout, 'audio/flac')
+        if 'json' in content_type or body.lstrip().startswith(b'{'):
+            try:
+                if json.loads(body).get('status') == 'timeout':
+                    raise SubgenTimeout('Subgen reported a transcription timeout')
+            except (ValueError, AttributeError):
+                pass
+            raise SubgenError('Subgen returned an error instead of SRT')
+        return body
+
+
+def probe(source, max_duration):
+    result = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json',
+                             '-i', f'/proc/self/fd/{source}'], pass_fds=(source,),
+                            capture_output=True, check=True, timeout=30)
+    media = json.loads(result.stdout)
+    streams = media.get('streams', [])
+    if any(stream.get('codec_type') == 'subtitle' for stream in streams):
+        return None
+    audio = [stream for stream in streams if stream.get('codec_type') == 'audio']
+    if not audio:
+        raise NoSpeech('video has no audio stream')
+    audio.sort(key=lambda stream: (is_commentary(stream), not stream.get('disposition', {}).get('default')))
+    track = audio[0]
+    videos = [stream for stream in streams if stream.get('codec_type') == 'video'
+              and not stream.get('disposition', {}).get('attached_pic')]
+    if not videos:
+        raise SubgenError('file has no video stream')
+    duration = float(media.get('format', {}).get('duration', track.get('duration', 'nan')))
+    if not math.isfinite(duration) or not 0 < duration <= max_duration:
+        raise SubgenError('media duration unavailable or outside configured subtitle limit')
+    audio_start = float(track.get('start_time', 0))
+    video_start = float(videos[0].get('start_time', 0))
+    offset = audio_start - video_start
+    if not math.isfinite(offset) or abs(offset) >= duration:
+        raise SubgenError('invalid audio timestamp offset')
+    if not isinstance(track.get('index'), int):
+        raise SubgenError('FFprobe did not identify an audio stream index')
+    return track['index'], duration, offset
+
+
+def is_commentary(stream):
+    return bool(stream.get('disposition', {}).get('comment')
+                or 'commentary' in stream.get('tags', {}).get('title', '').casefold())
+
+
+def extract(source, output, track, *, start=0, duration, max_bytes=None):
+    command = ['ffmpeg', '-v', 'error', '-nostdin', '-n', '-threads', '1', '-ss', str(start), '-i', f'/proc/self/fd/{source}',
+               '-map', f'0:{track}', '-vn', '-sn', '-dn', '-ac', '1', '-ar', '16000']
+    command.extend(('-t', str(duration)))
+    if max_bytes is not None:
+        command.extend(('-fs', str(max_bytes)))
+    command.extend(('-c:a', 'pcm_s16le' if output.suffix == '.wav' else 'flac', str(output)))
+    subprocess.run(command, pass_fds=(source,), capture_output=True, check=True, timeout=EXTRACT_TIMEOUT)
+    if max_bytes is not None and output.stat().st_size >= max_bytes:
+        raise SubgenError('extracted audio reached its upload size limit')
+
+
+def _milliseconds(parts):
+    hours, minutes, seconds, millis = map(int, parts)
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
+
+
+def _timestamp(value):
+    seconds, millis = divmod(value, 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f'{hours:02}:{minutes:02}:{seconds:02},{millis:03}'
+
+
+def normalize_srt(body, offset):
+    text = body.decode('utf-8-sig').replace('\r\n', '\n').strip()
+    if not text:
+        raise NoSpeech('Subgen returned no subtitle cues')
+    cues = []
+    delta = round(offset * 1000)
+    for block in re.split(r'\n[ \t]*\n', text):
+        lines = block.splitlines()
+        times = SRT_RANGE.fullmatch(lines[1]) if len(lines) >= 3 else None
+        if not times or not lines[0].isdigit() or not ''.join(lines[2:]).strip():
+            raise SubgenError('Subgen returned malformed SRT')
+        start = _milliseconds(times.groups()[:4]) + delta
+        end = _milliseconds(times.groups()[4:]) + delta
+        if end <= start:
+            raise SubgenError('Subgen returned an invalid subtitle interval')
+        if end > 0:
+            cues.append('\n'.join([str(len(cues) + 1), f'{_timestamp(max(0, start))} --> {_timestamp(end)}', *lines[2:]]))
+    if not cues:
+        raise NoSpeech('Subgen returned no subtitle cues on the video timeline')
+    result = ('\n\n'.join(cues) + '\n').encode('utf-8')
+    if len(result) > MAX_SRT_BYTES:
+        raise SubgenError('SRT exceeded the size limit')
+    return result
