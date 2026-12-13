@@ -121,6 +121,13 @@ The dispatcher sends one task at a time and waits for Stash's current jobs.
 Scheduled tasks are recorded once per named task per date and queued only
 within a 45-minute window, including short downtime.
 
+## Development checks
+
+Run the isolated tests with `python -m unittest discover -s tests -v` after
+installing the project requirements and FFmpeg. The GitHub Actions container
+check builds the sidecar image and runs the same suite inside it with networking
+disabled. Production releases are reviewed and deployed manually.
+
 ## Important
 
 Stash's `backupDatabase` is a synchronous API call, not a job ID. Configure
