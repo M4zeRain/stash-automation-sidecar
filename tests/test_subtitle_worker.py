@@ -262,7 +262,8 @@ class WorkerTests(unittest.TestCase):
                 self.published()
                 self.video.unlink()
                 self.worker.config = replace(self.config, cleanup_mode=mode)
-                with patch.object(subtitle_worker.time, 'time', side_effect=[1000, 1300]):
+                with patch.object(subtitle_worker, 'time') as clock:
+                    clock.time.side_effect = [1000, 1300]
                     self.worker.maintain_outputs()
                     self.assertTrue(self.caption.exists())
                     self.worker.maintain_outputs()
@@ -282,7 +283,8 @@ class WorkerTests(unittest.TestCase):
         for path, content in siblings.items():
             path.write_bytes(content)
         self.worker.config = replace(self.config, cleanup_mode='srt-and-directory')
-        with patch.object(subtitle_worker.time, 'time', side_effect=[1000, 1300]):
+        with patch.object(subtitle_worker, 'time') as clock:
+            clock.time.side_effect = [1000, 1300]
             self.worker.maintain_outputs()
             self.assertTrue(self.caption.exists())
             with self.assertLogs('subtitle_files', level='INFO') as logs:
