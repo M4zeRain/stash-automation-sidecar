@@ -58,3 +58,7 @@ Install the requirements and FFmpeg, then run
 `python -m unittest discover -s tests -v`. GitHub Actions also runs the suite in
 the image with networking disabled. Release changes go through pull request
 review and manual deployment.
+
+## License
+
+[BSD Zero Clause License (0BSD)](LICENSE).
