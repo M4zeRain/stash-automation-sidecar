@@ -76,12 +76,14 @@ access to the video directory and a filesystem that supports hard links.
 | `AUTOMATION_SUBTITLE_BACKFILL_INTERVAL_SECONDS` | `900` | Minimum time after sending backfill audio to Subgen before starting another backfill job. |
 | `AUTOMATION_SUBTITLE_ASR_TIMEOUT_SECONDS` | `18060` | Read timeout for the Subgen inference request. |
 | `AUTOMATION_SUBTITLE_MAX_DURATION_SECONDS` | `14400` | Maximum video duration for automatic subtitles. |
-| `AUTOMATION_SUBTITLE_CLEANUP` | `1` | Set to `0` to keep generated SRTs after videos are deleted. |
+| `AUTOMATION_SUBTITLE_CLEANUP` | `off` | Choose `off`, `srt`, or `srt-and-directory`. |
 
-Cleanup requires a healthy media mount and a video missing through the cleanup
-grace period. It removes an unedited SRT tracked in the state database only
-when that SRT is the sole entry in its directory. It can remove the directory
-if it is then empty and below a watched root.
+Keep cleanup `off` while verifying subtitle generation and playback. Set `srt`
+to allow removal of a tracked, unedited generated SRT after its video has been
+missing through the cleanup grace period. Set `srt-and-directory` to also
+remove the immediate empty directory below a watched root. Both modes require a
+healthy media mount and the SRT to be the sole entry in its directory. Existing
+explicit settings of `0` and `1` map to `off` and `srt-and-directory`.
 
 Before enabling apply mode for subtitles on a new installation, verify the
 sidecar's host metrics against the host and confirm that Stash discovers and
