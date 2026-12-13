@@ -1,7 +1,9 @@
 """Read media and manage only SRTs published by the subtitle worker."""
 
 from contextlib import contextmanager
+import errno
 from hashlib import sha256
+import logging
 import os
 from pathlib import Path
 import stat
@@ -9,6 +11,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 
+log = logging.getLogger(__name__)
 CAPTION_EXTENSIONS = {'.srt', '.vtt', '.ass', '.ssa', '.sub', '.idx', '.sup', '.smi', '.ttml'}
 VIDEO_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm', '.m4v', '.mpg', '.mpeg', '.ts', '.flv'}
 
@@ -205,7 +208,7 @@ def mark_cleanup_due(db, path, *, directory=False):
 
 
 def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_directory=False):
-    """Remove an owned, unedited SRT only when it is the folder's sole entry."""
+    """Remove an owned, unedited SRT after its video has been missing through the grace period."""
     video = Path(output.video_path)
     caption = Path(output.caption_path)
     remove_record = False
@@ -218,18 +221,26 @@ def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_direct
                 missing_since = None
             elif missing_since is None:
                 missing_since = now
-            elif now - missing_since >= grace and entries == [caption.name] and owned(fd, caption.name, output):
+            elif now - missing_since >= grace and owned(fd, caption.name, output):
                 media.check_directory(video.parent, fd)
-                if os.listdir(fd) == [caption.name] and owned(fd, caption.name, output):
+                if video.name in os.listdir(fd):
+                    missing_since = None
+                elif owned(fd, caption.name, output):
                     os.unlink(caption.name, dir_fd=fd)
                     remove_record = True
+                    log.info('Removed generated subtitle: %s', caption)
                     if remove_empty_directory and video.parent not in media.roots:
                         try:
                             with media.directory(video.parent.parent) as grandparent:
                                 media.check_directory(video.parent, fd)
                                 os.rmdir(video.parent.name, dir_fd=grandparent)
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                                log.info('Kept subtitle directory because other entries remain: %s', video.parent)
+                            else:
+                                log.warning('Could not remove subtitle directory %s: %s', video.parent, exc)
+                        else:
+                            log.info('Removed empty subtitle directory: %s', video.parent)
     except FileNotFoundError:
         if not media.available():
             raise MediaUnavailable('Media volume disappeared during subtitle cleanup')

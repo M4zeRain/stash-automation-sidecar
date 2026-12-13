@@ -232,20 +232,9 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(self.folder.exists())
         self.assertTrue(self.root.is_dir())
 
-    def test_cleanup_leaves_shared_folders_edited_captions_and_missing_mounts_alone(self):
+    def test_cleanup_preserves_edited_captions_and_requires_healthy_mount(self):
         output = self.published()
         self.video.unlink()
-        for sibling in ('other.mkv', 'other.en.srt', '.hidden'):
-            with self.subTest(sibling=sibling):
-                path = self.folder / sibling
-                path.touch()
-                self.assertFalse(subtitle_files.cleanup(self.db, self.media, output, 1000, now=1500, grace=300))
-                self.assertTrue(self.caption.exists())
-                path.unlink()
-        nested = self.folder / 'other-folder'
-        nested.mkdir()
-        self.assertFalse(subtitle_files.cleanup(self.db, self.media, output, 1000, now=1500, grace=300))
-        nested.rmdir()
         self.sentinel.unlink()
         with self.assertRaises(subtitle_files.MediaUnavailable):
             subtitle_files.cleanup(self.db, self.media, output, 1000, now=1500, grace=300)
@@ -279,6 +268,30 @@ class WorkerTests(unittest.TestCase):
                     self.worker.maintain_outputs()
                 self.assertFalse(self.caption.exists())
                 self.assertEqual(self.folder.exists(), directory_exists)
+
+    def test_worker_removes_only_tracked_srt_from_shared_directory_and_logs_why(self):
+        self.published()
+        self.video.unlink()
+        siblings = {
+            self.folder / 'other.mkv': b'other video',
+            self.folder / 'other.en.srt': SRT,
+            self.folder / '.hidden': b'hidden marker',
+            self.folder / 'nested' / 'other.txt': b'nested file',
+        }
+        (self.folder / 'nested').mkdir()
+        for path, content in siblings.items():
+            path.write_bytes(content)
+        self.worker.config = replace(self.config, cleanup_mode='srt-and-directory')
+        with patch.object(subtitle_worker.time, 'time', side_effect=[1000, 1300]):
+            self.worker.maintain_outputs()
+            self.assertTrue(self.caption.exists())
+            with self.assertLogs('subtitle_files', level='INFO') as logs:
+                self.worker.maintain_outputs()
+        self.assertFalse(self.caption.exists())
+        self.assertEqual(self.db.execute('SELECT count(*) FROM subtitle_outputs').fetchone(), (0,))
+        for path, content in siblings.items():
+            self.assertEqual(path.read_bytes(), content)
+        self.assertIn(f'Kept subtitle directory because other entries remain: {self.folder}', '\n'.join(logs.output))
 
     def test_cleanup_configuration_defaults_off_and_accepts_explicit_modes(self):
         with patch.dict(os.environ, {}, clear=True):
