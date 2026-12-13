@@ -32,6 +32,14 @@ def number(key, default, *, minimum=0):
     return value
 
 
+def configured_cleanup_mode():
+    value = os.getenv('AUTOMATION_SUBTITLE_CLEANUP', 'off').strip().lower()
+    mode = {'0': 'off', '1': 'srt-and-directory'}.get(value, value)
+    if mode not in ('off', 'srt', 'srt-and-directory'):
+        raise ValueError('AUTOMATION_SUBTITLE_CLEANUP must be off, srt or srt-and-directory')
+    return mode
+
+
 @dataclass(frozen=True)
 class Config:
     url: str
@@ -44,7 +52,7 @@ class Config:
     asr_timeout: float
     max_duration: float
     backfill_interval: float
-    cleanup: bool
+    cleanup_mode: str
 
     @classmethod
     def from_env(cls):
@@ -59,7 +67,7 @@ class Config:
             number('AUTOMATION_SUBTITLE_ASR_TIMEOUT_SECONDS', 18_060, minimum=1),
             number('AUTOMATION_SUBTITLE_MAX_DURATION_SECONDS', 14_400, minimum=1),
             number('AUTOMATION_SUBTITLE_BACKFILL_INTERVAL_SECONDS', 900),
-            os.getenv('AUTOMATION_SUBTITLE_CLEANUP', '1') != '0',
+            configured_cleanup_mode(),
         )
 
 
@@ -82,7 +90,7 @@ class Worker:
         if self.stop.is_set():
             return
         if not self.media.available():
-            if self.config.cleanup:
+            if self.config.cleanup_mode != 'off':
                 with self.db:
                     self.db.execute('UPDATE subtitle_outputs SET missing_since=NULL WHERE missing_since IS NOT NULL')
             return
@@ -202,7 +210,7 @@ class Worker:
                                         (output.caption_path,))
             except OSError as exc:
                 log.warning('Could not recover staged subtitle: %s', exc)
-        if not self.config.cleanup:
+        if self.config.cleanup_mode == 'off':
             return
         now = time.time()
         rows = self.db.execute(f'''
@@ -212,7 +220,10 @@ class Worker:
         for *fields, missing_since in rows:
             output = subtitle_files.Output(*fields)
             try:
-                subtitle_files.cleanup(self.db, self.media, output, missing_since, now=now, grace=self.cleanup_grace)
+                subtitle_files.cleanup(
+                    self.db, self.media, output, missing_since, now=now, grace=self.cleanup_grace,
+                    remove_empty_directory=self.config.cleanup_mode == 'srt-and-directory',
+                )
             except OSError as exc:
                 with self.db:
                     self.db.execute('UPDATE subtitle_outputs SET checked_at=?, missing_since=NULL WHERE caption_path=?',
@@ -222,6 +233,10 @@ class Worker:
 
 def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace):
     with closing(sqlite3.connect(db_path, timeout=30)) as db, requests.Session() as http:
+        log.info('Generated subtitle cleanup mode=%s', config.cleanup_mode)
+        if config.cleanup_mode == 'off':
+            with db:
+                db.execute('UPDATE subtitle_outputs SET missing_since=NULL WHERE missing_since IS NOT NULL')
         http.trust_env = False
         admission = subgen_client.Admission(http, config.meminfo, config.pressure, config.llama_props,
                                             config.sleeping_gib, config.loaded_gib, config.full_avg60)

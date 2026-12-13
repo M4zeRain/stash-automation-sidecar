@@ -42,7 +42,7 @@ class WorkerTests(unittest.TestCase):
         self.db = self.enterContext(closing(automation.database()))
         self.media = subtitle_files.Media((self.root,), self.sentinel)
         self.config = subtitle_worker.Config('http://subgen.test', '', self.temp / 'meminfo', self.temp / 'pressure',
-                                              15, 8, 2, 30, 600, 0, True)
+                                              15, 8, 2, 30, 600, 0, 'off')
         self.admission = Mock()
         self.admission.deferred.return_value = None
         self.subgen = Mock()
@@ -226,7 +226,9 @@ class WorkerTests(unittest.TestCase):
         self.video.unlink()
         self.assertFalse(subtitle_files.cleanup(self.db, self.media, output, None, now=1000, grace=300))
         self.assertFalse(subtitle_files.cleanup(self.db, self.media, output, 1000, now=1299, grace=300))
-        self.assertTrue(subtitle_files.cleanup(self.db, self.media, output, 1000, now=1300, grace=300))
+        self.assertTrue(subtitle_files.cleanup(
+            self.db, self.media, output, 1000, now=1300, grace=300, remove_empty_directory=True,
+        ))
         self.assertFalse(self.folder.exists())
         self.assertTrue(self.root.is_dir())
 
@@ -252,14 +254,42 @@ class WorkerTests(unittest.TestCase):
         self.assertFalse(subtitle_files.cleanup(self.db, self.media, output, 1000, now=1500, grace=300))
         self.assertEqual(self.caption.read_bytes(), b'edited by owner')
 
-    def test_cleanup_can_be_disabled(self):
+    def test_off_mode_leaves_an_eligible_generated_caption_in_place(self):
         self.published()
         self.video.unlink()
         self.db.execute('UPDATE subtitle_outputs SET missing_since=1000')
         self.db.commit()
-        self.worker.config = replace(self.config, cleanup=False)
         self.worker.maintain_outputs()
         self.assertTrue(self.caption.exists())
+        self.assertTrue(self.folder.exists())
+
+    def test_worker_applies_srt_and_directory_cleanup_as_separate_options(self):
+        for mode, directory_exists in (('srt', True), ('srt-and-directory', False)):
+            with self.subTest(mode=mode):
+                self.folder = self.root / mode
+                self.folder.mkdir()
+                self.video = self.folder / 'example.mkv'
+                self.caption = self.folder / 'example.en.srt'
+                self.published()
+                self.video.unlink()
+                self.worker.config = replace(self.config, cleanup_mode=mode)
+                with patch.object(subtitle_worker.time, 'time', side_effect=[1000, 1300]):
+                    self.worker.maintain_outputs()
+                    self.assertTrue(self.caption.exists())
+                    self.worker.maintain_outputs()
+                self.assertFalse(self.caption.exists())
+                self.assertEqual(self.folder.exists(), directory_exists)
+
+    def test_cleanup_configuration_defaults_off_and_accepts_explicit_modes(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(subtitle_worker.Config.from_env().cleanup_mode, 'off')
+        for setting, mode in (('off', 'off'), ('srt', 'srt'), ('srt-and-directory', 'srt-and-directory'),
+                              ('0', 'off'), ('1', 'srt-and-directory')):
+            with self.subTest(setting=setting), patch.dict(os.environ, {'AUTOMATION_SUBTITLE_CLEANUP': setting}):
+                self.assertEqual(subtitle_worker.Config.from_env().cleanup_mode, mode)
+        with patch.dict(os.environ, {'AUTOMATION_SUBTITLE_CLEANUP': 'invalid'}):
+            with self.assertRaisesRegex(ValueError, 'AUTOMATION_SUBTITLE_CLEANUP'):
+                subtitle_worker.Config.from_env()
 
     def test_cleanup_preserves_a_caption_rewritten_with_identical_text(self):
         output = self.published()
@@ -275,6 +305,7 @@ class WorkerTests(unittest.TestCase):
         self.video.unlink()
         self.db.execute('UPDATE subtitle_outputs SET missing_since=1000')
         self.db.commit()
+        self.worker.config = replace(self.config, cleanup_mode='srt')
         self.sentinel.unlink()
         self.worker.run_once()
         self.assertEqual(self.db.execute('SELECT missing_since FROM subtitle_outputs').fetchone(), (None,))

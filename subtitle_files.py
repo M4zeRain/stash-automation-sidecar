@@ -204,7 +204,7 @@ def mark_cleanup_due(db, path, *, directory=False):
             db.execute('UPDATE subtitle_outputs SET checked_at=0 WHERE video_path=?', (path,))
 
 
-def cleanup(db, media, output, missing_since, *, now, grace):
+def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_directory=False):
     """Remove an owned, unedited SRT only when it is the folder's sole entry."""
     video = Path(output.video_path)
     caption = Path(output.caption_path)
@@ -223,7 +223,7 @@ def cleanup(db, media, output, missing_since, *, now, grace):
                 if os.listdir(fd) == [caption.name] and owned(fd, caption.name, output):
                     os.unlink(caption.name, dir_fd=fd)
                     remove_record = True
-                    if video.parent not in media.roots:
+                    if remove_empty_directory and video.parent not in media.roots:
                         try:
                             with media.directory(video.parent.parent) as grandparent:
                                 media.check_directory(video.parent, fd)
