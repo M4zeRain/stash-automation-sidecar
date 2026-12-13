@@ -109,6 +109,22 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.admission.deferred.call_count, 3)
         self.assertEqual(self.db.execute('SELECT published, scan_pending FROM subtitle_outputs').fetchone(), (1, 1))
 
+    def test_worker_publishes_valid_cues_when_subgen_returns_invalid_intervals(self):
+        self.synthetic_video()
+        self.subgen.english.return_value = b'\n'.join((
+            SRT,
+            b'2\n00:00:01,000 --> 00:00:01,000\nZero duration.\n',
+            b'3\n00:00:01,300 --> 00:00:01,200\nReversed interval.\n',
+            b'4\n00:00:01,400 --> 00:00:01,800\nA second valid cue.\n',
+        ))
+        with self.assertLogs('subgen_client', level='WARNING') as logs:
+            self.worker.run_once()
+        self.assertEqual(self.job(), ('finished', 1, 'en'))
+        self.subgen.english.assert_called_once()
+        cues = [block.splitlines() for block in self.caption.read_text().strip().split('\n\n')]
+        self.assertEqual([(cue[0], cue[-1]) for cue in cues], [('1', 'A test caption.'), ('2', 'A second valid cue.')])
+        self.assertIn('Discarded 2 Subgen subtitle cue(s) with non-positive duration', '\n'.join(logs.output))
+
     def test_forced_or_foreign_external_caption_counts_as_suitable(self):
         self.video.write_bytes(b'fixture video')
         existing = self.folder / 'example.ja.forced.ass'
@@ -413,6 +429,11 @@ class SubgenClientTests(unittest.TestCase):
         self.assertIn(b'00:00:00,000 --> 00:00:00,750', subgen_client.normalize_srt(SRT, -0.25))
         with self.assertRaises(subgen_client.SubgenError):
             subgen_client.normalize_srt(b'this is not a caption', 0)
+
+    def test_srt_with_only_invalid_intervals_is_rejected(self):
+        body = b'1\n00:00:01,000 --> 00:00:01,000\nZero duration.\n'
+        with self.assertRaisesRegex(subgen_client.SubgenError, 'no usable cues'):
+            subgen_client.normalize_srt(body, 0)
 
 
 def response(body, content_type):

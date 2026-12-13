@@ -1,6 +1,7 @@
 """Subgen uploads, temporary audio extraction, and host admission checks."""
 
 import json
+import logging
 import math
 import re
 import subprocess
@@ -9,6 +10,7 @@ from uuid import uuid4
 import requests
 
 
+log = logging.getLogger(__name__)
 MAX_SRT_BYTES = 4 * 1024 * 1024
 DETECT_TIMEOUT = 650
 EXTRACT_TIMEOUT = 900
@@ -195,6 +197,7 @@ def normalize_srt(body, offset):
     if not text:
         raise NoSpeech('Subgen returned no subtitle cues')
     cues = []
+    invalid_intervals = 0
     delta = round(offset * 1000)
     for block in re.split(r'\n[ \t]*\n', text):
         lines = block.splitlines()
@@ -204,12 +207,17 @@ def normalize_srt(body, offset):
         start = _milliseconds(times.groups()[:4]) + delta
         end = _milliseconds(times.groups()[4:]) + delta
         if end <= start:
-            raise SubgenError('Subgen returned an invalid subtitle interval')
+            invalid_intervals += 1
+            continue
         if end > 0:
             cues.append('\n'.join([str(len(cues) + 1), f'{_timestamp(max(0, start))} --> {_timestamp(end)}', *lines[2:]]))
     if not cues:
+        if invalid_intervals:
+            raise SubgenError('Subgen returned invalid subtitle intervals and no usable cues')
         raise NoSpeech('Subgen returned no subtitle cues on the video timeline')
     result = ('\n\n'.join(cues) + '\n').encode('utf-8')
     if len(result) > MAX_SRT_BYTES:
         raise SubgenError('SRT exceeded the size limit')
+    if invalid_intervals:
+        log.warning('Discarded %d Subgen subtitle cue(s) with non-positive duration', invalid_intervals)
     return result
