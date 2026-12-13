@@ -82,8 +82,9 @@ Keep cleanup `off` while verifying subtitle generation and playback. Set `srt`
 to allow removal of a tracked, unedited generated SRT after its video has been
 missing through the cleanup grace period. Set `srt-and-directory` to also
 remove the immediate empty directory below a watched root. Both modes require a
-healthy media mount and the SRT to be the sole entry in its directory. Existing
-explicit settings of `0` and `1` map to `off` and `srt-and-directory`.
+healthy media mount. If other entries remain, `srt-and-directory` removes the
+tracked SRT and logs why it kept the directory. Existing explicit settings of
+`0` and `1` map to `off` and `srt-and-directory`.
 
 Before enabling apply mode for subtitles on a new installation, verify the
 sidecar's host metrics against the host and confirm that Stash discovers and
