@@ -11,7 +11,8 @@ dist/
 .coverage
 htmlcov/
 
-# Local credentials
+# Local configuration and credentials
+/compose.yml
 .env
 .env.*
 !.env.example

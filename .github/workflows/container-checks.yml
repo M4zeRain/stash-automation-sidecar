@@ -21,6 +21,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate the example Compose file
+        env:
+          MEDIA_DIRECTORY: ${{ runner.temp }}
+        run: docker compose -f compose.example.yml config --quiet
+
       - name: Build sidecar image
         run: docker build --pull --tag stash-automation-sidecar:ci .
 
