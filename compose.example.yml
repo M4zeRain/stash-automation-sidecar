@@ -1,0 +1,35 @@
+services:
+  stash-automation:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777
+    environment:
+      STASH_URL: "${STASH_URL:-http://stash:9999/graphql}"
+      AUTOMATION_MEDIA_ROOTS: "${MEDIA_CONTAINER_PATH:-/media/library}"
+      AUTOMATION_APPLY: "${AUTOMATION_APPLY:-0}"
+    volumes:
+      - state:/config
+      - type: bind
+        source: "${MEDIA_DIRECTORY:?Set MEDIA_DIRECTORY to the host media directory}"
+        target: "${MEDIA_CONTAINER_PATH:-/media/library}"
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - stash_api_key
+    networks:
+      - stash
+
+secrets:
+  stash_api_key:
+    file: ./secrets/stash_api_key
+
+volumes:
+  state:
+
+networks:
+  stash:
+    external: true
+    name: "${STASH_NETWORK:-stash}"
