@@ -19,6 +19,7 @@ import requests
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+import healthcheck
 import subtitle_queue
 import subtitle_files
 import subtitle_worker
@@ -98,6 +99,7 @@ stop = threading.Event()
 changes = {}
 dir_changes = {}
 lock = threading.Lock()
+heartbeat = None
 
 SCENES = '''query($filter: FindFilterType) { findScenes(filter:$filter) { count scenes { id created_at files { path } } } }'''
 SCENES_WITH_SUBTITLE_FILES = '''query($filter: FindFilterType) {
@@ -130,6 +132,8 @@ CAPTION_SCAN_OPTIONS = {
 
 
 def gql(query, variables=None):
+    if heartbeat is not None:
+        heartbeat.record()
     key = Path('/run/secrets/stash_api_key').read_text().strip()
     r = requests.post(URL, json={'query': query, 'variables': variables or {}}, headers={'ApiKey': key}, timeout=(300 if 'backupDatabase' in query else 45))
     try:
@@ -678,6 +682,8 @@ def schedule_rescan(db):
 
 
 def main():
+    global heartbeat
+    healthcheck.clear_heartbeat()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     db = database()
@@ -709,7 +715,15 @@ def main():
             worker.start()
     last = 0
     try:
+        if worker is not None or not (SUBTITLES_ENABLED and APPLY):
+            threads = [observer, *observer.emitters]
+            if worker is not None:
+                threads.append(worker)
+            heartbeat = healthcheck.Heartbeat(threads)
+            heartbeat.record()
         while not stop.wait(POLL):
+            if heartbeat is not None:
+                heartbeat.record()
             stable_events(db)
             stable_directories(db)
             if time.monotonic() - last >= RECONCILE:
@@ -729,6 +743,8 @@ def main():
                     log.exception('Reconciliation/processing failed; will retry')
                 last = time.monotonic()
     finally:
+        heartbeat = None
+        healthcheck.clear_heartbeat()
         stop.set()
         observer.stop()
         observer.join()

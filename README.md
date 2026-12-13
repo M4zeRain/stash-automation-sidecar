@@ -102,6 +102,15 @@ folders are not accessible, cleaning is held. A scheduled backup does **not**
 include filesystem-backed blobs. Back up the configured Stash blob directory
 separately.
 
+## Container health
+
+The image includes a Docker health check. After startup, the sidecar records
+local progress while its watcher and any enabled subtitle worker are alive.
+The check becomes unhealthy if the heartbeat is missing or stops advancing
+for 10 minutes. It requires a writable `/tmp` and uses local state, so Stash
+or Subgen availability and transcription duration are independent of the
+health check.
+
 ## Maintenance schedule
 
 Each JSON entry specifies a unique `name`, a `job`, and a start time `at` in
