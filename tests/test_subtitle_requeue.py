@@ -1,0 +1,132 @@
+from contextlib import closing, redirect_stdout
+from io import StringIO
+from pathlib import Path
+import sqlite3
+import stat
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import automation
+import subtitle_files
+import subtitle_maintenance
+import subtitle_queue
+import subtitle_requeue
+
+
+class SubtitleRequeueTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(TemporaryDirectory()))
+        self.root = self.temp / 'media'
+        self.root.mkdir()
+        self.sentinel = self.root / '.ready'
+        self.sentinel.touch()
+        self.db_path = self.temp / 'state.db'
+        self.enterContext(patch.multiple(automation, DB_PATH=self.db_path, ROOTS=(self.root,),
+                                         MEDIA_SENTINEL=self.sentinel, SUBTITLES_ENABLED=True))
+        self.db = self.enterContext(closing(automation.database()))
+
+    def add_job(self, file_id, *, status='failed', reason=None, error=None, backfill=1, listed=1):
+        path = self.root / f'private-fixture-{file_id}.mkv'
+        path.write_bytes(b'disposable media')
+        with self.db:
+            self.db.execute('''
+                INSERT INTO subtitle_jobs
+                    (file_id, path, imported_at, modified_at, size, backfill, listed, status,
+                     attempts, last_error, skip_reason, language, signature, stable_since)
+                VALUES (?, ?, 1, 'fixture', 16, ?, ?, ?, 4, ?, ?, 'en', 'signature', 2)
+            ''', (file_id, str(path), backfill, listed, status, error, reason))
+        return path
+
+    def cli(self, *args):
+        output = StringIO()
+        with redirect_stdout(output):
+            subtitle_maintenance.main(list(args), db_path=self.db_path)
+        return output.getvalue()
+
+    def test_preview_selects_exact_matches_without_changing_or_exposing_media(self):
+        self.add_job('1', error='invalid interval')
+        self.add_job('2', error='invalid interval', backfill=0)
+        self.add_job('3', error='invalid interval', listed=0)
+        self.add_job('4', error='other error')
+        output = self.cli('requeue', '--status', 'failed', '--reason', 'invalid interval', '--backfill-only')
+        self.assertIn('Dry run. 1 jobs eligible', output)
+        self.assertIn('file_id=1 previous_status=failed', output)
+        self.assertNotIn('private-fixture', output)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM subtitle_jobs WHERE status='failed'").fetchone(), (4,))
+        self.assertFalse(list(self.temp.glob('*.subtitle-backup-*.db')))
+
+    def test_apply_requires_pause_without_active_claims_or_staged_outputs(self):
+        video = self.add_job('1')
+        with self.assertRaisesRegex(SystemExit, 'Pause all'):
+            self.cli('requeue', '--file-id', '1', '--apply')
+        self.add_job('2', status='running')
+        subtitle_queue.set_pause(self.db, 'all')
+        with self.assertRaisesRegex(SystemExit, 'running subtitle claims'):
+            self.cli('requeue', '--file-id', '1', '--apply')
+        with self.db:
+            self.db.execute("UPDATE subtitle_jobs SET status='finished' WHERE file_id='2'")
+        media = subtitle_files.Media((self.root,), self.sentinel)
+        with media.directory(self.root) as fd:
+            signature = subtitle_files.signature(fd, video.name)
+            subtitle_files.stage(self.db, media, fd, video, signature, b'fixture staged output')
+        with self.assertRaisesRegex(SystemExit, 'staged subtitle outputs'):
+            self.cli('requeue', '--file-id', '1', '--apply')
+        self.assertFalse(list(self.temp.glob('*.subtitle-backup-*.db')))
+
+    def test_apply_backs_up_before_resetting_only_selected_jobs(self):
+        self.add_job('1', error='invalid interval')
+        self.add_job('2', error='unrelated')
+        subtitle_queue.set_pause(self.db, 'all')
+        output = self.cli('requeue', '--file-id', '1', '--apply')
+        self.assertIn('Requeued 1 subtitle jobs.', output)
+        select = 'SELECT file_id, status, attempts, last_error, language, signature FROM subtitle_jobs ORDER BY file_id'
+        self.assertEqual(self.db.execute(select).fetchall(), [
+            ('1', 'pending', 0, None, 'en', 'signature'),
+            ('2', 'failed', 4, 'unrelated', 'en', 'signature'),
+        ])
+        backup, = self.temp.glob('*.subtitle-backup-*.db')
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        with closing(sqlite3.connect(f'{backup.as_uri()}?mode=ro', uri=True)) as snapshot:
+            self.assertEqual(snapshot.execute(select).fetchall(), [
+                ('1', 'failed', 4, 'invalid interval', 'en', 'signature'),
+                ('2', 'failed', 4, 'unrelated', 'en', 'signature'),
+            ])
+
+    def test_skipped_requeue_is_selective_and_protects_no_speech(self):
+        self.add_job('1', status='skipped', reason='no_usable_subtitle_cues')
+        self.add_job('2', status='skipped', error='Subgen returned no subtitle cues')
+        self.add_job('3', status='skipped', reason='no_audio')
+        self.add_job('4', status='skipped', reason='existing_embedded_caption')
+        subtitle_queue.set_pause(self.db, 'all')
+        with self.assertRaisesRegex(SystemExit, 'requires a reason or file ID'):
+            self.cli('requeue', '--status', 'skipped', '--apply')
+        self.assertIn('Requeued 0 subtitle jobs', self.cli('requeue', '--file-id', '1', '--file-id', '2',
+                                                          '--file-id', '3', '--apply'))
+        self.assertIn('Requeued 1 subtitle jobs',
+                      self.cli('requeue', '--status', 'skipped', '--reason', 'existing_embedded_caption', '--apply'))
+        self.assertEqual(self.db.execute('SELECT file_id, status FROM subtitle_jobs ORDER BY file_id').fetchall(),
+                         [('1', 'skipped'), ('2', 'skipped'), ('3', 'skipped'), ('4', 'pending')])
+
+    def test_refuses_to_overwrite_an_existing_backup(self):
+        self.add_job('1')
+        subtitle_queue.set_pause(self.db, 'all')
+        backup = self.temp / 'keep.db'
+        backup.write_bytes(b'preexisting')
+        with self.assertRaisesRegex(SystemExit, 'File exists'):
+            self.cli('requeue', '--file-id', '1', '--apply', '--backup', str(backup))
+        self.assertEqual(backup.read_bytes(), b'preexisting')
+        self.assertEqual(self.db.execute('SELECT status, attempts FROM subtitle_jobs').fetchone(), ('failed', 4))
+
+    def test_audit_reports_extractable_tracks_and_preserves_known_no_speech(self):
+        self.add_job('1', status='skipped')
+        self.add_job('2', status='skipped', reason='no_audio')
+        self.add_job('3', status='skipped', reason='existing_embedded_caption', listed=0)
+        self.add_job('4', status='skipped', reason='existing_embedded_caption')
+        text = {'streams': [{'index': 2, 'codec_type': 'subtitle', 'codec_name': 'subrip', 'tags': {'language': 'eng'}}]}
+        bitmap = {'streams': [{'index': 2, 'codec_type': 'subtitle', 'codec_name': 'hdmv_pgs_subtitle'}]}
+        with patch.object(subtitle_requeue.subgen_client, 'probe_media', side_effect=[text, bitmap]) as probe:
+            output = self.cli('audit-embedded')
+        self.assertEqual(output.splitlines(), ['file_id=1 extractable en', 'file_id=4 no_eligible_embedded_caption'])
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM subtitle_jobs WHERE status='skipped'").fetchone(), (4,))

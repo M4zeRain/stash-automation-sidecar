@@ -1,4 +1,4 @@
-"""Drain and resume the subtitle queue without restarting the sidecar."""
+"""Pause, inspect, and selectively requeue subtitle jobs."""
 
 import argparse
 from contextlib import closing
@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 import subtitle_queue
+import subtitle_requeue
 
 
 def report(db, now):
@@ -37,16 +38,56 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     actions.add_parser('status')
     actions.add_parser('pause').add_argument('scope', choices=('backfill', 'all'))
     actions.add_parser('resume')
+    requeue = actions.add_parser('requeue', help='preview or reset selected failed or skipped jobs')
+    requeue.add_argument('--status', choices=('failed', 'skipped'))
+    requeue.add_argument('--reason', help='match a recorded skip reason or exact error')
+    requeue.add_argument('--file-id', action='append', default=[])
+    requeue.add_argument('--backfill-only', action='store_true')
+    requeue.add_argument('--apply', action='store_true')
+    requeue.add_argument('--backup', type=Path, help='optional path for the pre-change backup')
+    audit = actions.add_parser('audit-embedded', help='inspect listed historical skips for extractable tracks')
+    audit.add_argument('--file-id', action='append', default=[])
     args = parser.parse_args(argv)
-    mode = 'ro' if args.action == 'status' else 'rw'
+    if args.action == 'requeue':
+        if not (args.status or args.reason or args.file_id):
+            requeue.error('provide --status, --reason, or --file-id')
+        if args.backup and not args.apply:
+            requeue.error('--backup requires --apply')
+    write = args.action in ('pause', 'resume') or (args.action == 'requeue' and args.apply)
+    mode = 'rw' if write else 'ro'
     try:
         with closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode={mode}', uri=True, timeout=5)) as db:
+            if args.action == 'requeue':
+                selection = dict(status=args.status, reason=args.reason, file_ids=args.file_id,
+                                 backfill_only=args.backfill_only)
+                if args.apply:
+                    rows, backup = subtitle_requeue.apply_requeue(db, db_path, destination=args.backup, **selection)
+                    print(f'Requeued {len(rows)} subtitle jobs.')
+                    if backup:
+                        print(f'SQLite backup saved to {backup}')
+                else:
+                    rows = subtitle_requeue.candidates(db, **selection)
+                    print(f'Dry run. {len(rows)} jobs eligible for requeue.')
+                for file_id, status in rows:
+                    print(f'file_id={file_id} previous_status={status}')
+                return
+            if args.action == 'audit-embedded':
+                from automation import MEDIA_SENTINEL, ROOTS
+                from subtitle_files import Media
+                from subtitle_tracks import CaptionPolicy
+
+                media = Media(ROOTS, MEDIA_SENTINEL)
+                for file_id, finding in subtitle_requeue.audit_embedded(
+                    db, media, CaptionPolicy.from_env(), file_ids=args.file_id,
+                ):
+                    print(f'file_id={file_id} {finding}')
+                return
             if args.action == 'pause':
                 subtitle_queue.set_pause(db, args.scope)
             elif args.action == 'resume':
                 subtitle_queue.set_pause(db, 'none')
             report(db, time.time())
-    except sqlite3.Error as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise SystemExit(f'Subtitle maintenance could not read or update the queue. {exc}') from exc
 
 

@@ -59,6 +59,34 @@ that may still be running keeps inference held through the previous lease.
 Claims created by older releases keep their original lease. For an orderly
 shutdown, pause all subtitle work and wait for `state=paused` and `staged=0`.
 
+## Selective subtitle requeue
+
+`requeue` previews listed jobs by default. Select them by `--status`, exact
+`--reason`, or repeated `--file-id` values. Combine selectors to narrow the
+result. Add `--backfill-only` to restrict the selection to backfill.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance requeue \
+  --status failed --reason 'Subgen returned an invalid subtitle interval' --backfill-only
+```
+
+Check the file IDs in the preview. To apply, use `pause all`, wait for the queue
+to drain and for staged output to clear, then repeat the command with
+`--apply`. The command saves a private SQLite backup beside the database before
+resetting the selected jobs. Use `--backup` with an unused path inside the
+container to choose a different backup location. Requeue preserves the jobs'
+media metadata and detected language. Use `resume` when you are ready to
+continue processing.
+
+Skipped jobs require an explicit reason or file ID to requeue. Known no-audio
+and no-usable-cue skips are protected. To find historical embedded-caption
+skips, run the read-only audit. It reports file IDs and extractable languages
+using FFprobe and the configured caption preferences.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance audit-embedded
+```
+
 ## Troubleshooting
 
 - Check `docker compose logs --tail 100 stash-automation` for the
