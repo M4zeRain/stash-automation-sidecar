@@ -32,7 +32,7 @@ def initialize(db):
         )
     ''')
     columns = {row[1] for row in db.execute('PRAGMA table_info(subtitle_jobs)')}
-    for name, kind in (('language', 'TEXT'), ('signature', 'TEXT'), ('stable_since', 'REAL')):
+    for name, kind in (('language', 'TEXT'), ('signature', 'TEXT'), ('stable_since', 'REAL'), ('skip_reason', 'TEXT')):
         if name not in columns:
             db.execute(f'ALTER TABLE subtitle_jobs ADD COLUMN {name} {kind}')
     db.execute('''
@@ -90,7 +90,7 @@ def discover(db, scenes, roots, *, now, backfill):
         db.executemany('''
             UPDATE subtitle_jobs SET path=?, imported_at=?, modified_at=?, size=?, backfill=?,
                 status='pending', attempts=0, retry_at=0, lease_until=0, claim_token=NULL, last_error=NULL,
-                language=NULL, signature=NULL, stable_since=NULL
+                language=NULL, signature=NULL, stable_since=NULL, skip_reason=NULL
             WHERE file_id=? AND (status != 'running' OR lease_until <= ?)
                 AND (path, imported_at, modified_at, size) != (?, ?, ?, ?)
         ''', ((*video, video[1] <= cutoff, file_id, now, *video) for file_id, video in files.items()))
@@ -117,16 +117,18 @@ def claim(db, *, now, lease_seconds, backfill_interval=0):
     return Claim(*rows[0]) if rows else None
 
 
-def settle(db, job, *, now, status, retry_at=0, error=None, count_attempt=True):
+def settle(db, job, *, now, status, retry_at=0, error=None, count_attempt=True, skip_reason=None):
     """Record a result or defer a retry while the original claim is still valid."""
     if status not in ('pending', 'skipped', 'finished', 'failed'):
         raise ValueError(f'Invalid subtitle job status: {status}')
+    if (status == 'skipped') != bool(skip_reason):
+        raise ValueError('A skip reason is required only for skipped subtitle jobs')
     with db:
         result = db.execute('''
-            UPDATE subtitle_jobs SET status=?, retry_at=?, last_error=?, lease_until=0, claim_token=NULL,
+            UPDATE subtitle_jobs SET status=?, retry_at=?, last_error=?, skip_reason=?, lease_until=0, claim_token=NULL,
                 attempts=attempts-?
             WHERE file_id=? AND status='running' AND claim_token=? AND lease_until > ?
-        ''', (status, retry_at, error, int(not count_attempt), job.file_id, job.token, now))
+        ''', (status, retry_at, error, skip_reason, int(not count_attempt), job.file_id, job.token, now))
     return result.rowcount == 1
 
 

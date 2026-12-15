@@ -28,6 +28,8 @@ import time, newest first. Existing-library backfill is off by default. When
 enabled, it has a configurable minimum interval between inference submissions.
 Ready new imports can run during that interval after the active job finishes.
 Queue state and retries persist in SQLite.
+New skips record a reason such as an existing caption, missing audio, or
+no usable subtitle cues. Older skips may have no recorded reason.
 
 Before submitting work, the sidecar checks host `MemAvailable` and memory PSI
 `full avg60`. When llama.cpp's private `GET /props` route confirms a loaded

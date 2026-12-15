@@ -105,15 +105,17 @@ class Worker:
         if job is None:
             return
         try:
-            status = self.process(job)
+            skip_reason = self.process(job)
         except (Deferred, subtitle_files.MediaUnavailable, FileNotFoundError) as exc:
             self.defer(job, str(exc))
         except subgen_client.NoSpeech as exc:
-            subtitle_queue.settle(self.db, job, now=time.time(), status='skipped', error=str(exc))
+            subtitle_queue.settle(self.db, job, now=time.time(), status='skipped',
+                                  error=str(exc), skip_reason=exc.reason)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, requests.RequestException) as exc:
             self.retry(job, exc)
         else:
-            subtitle_queue.settle(self.db, job, now=time.time(), status=status)
+            status = 'skipped' if skip_reason else 'finished'
+            subtitle_queue.settle(self.db, job, now=time.time(), status=status, skip_reason=skip_reason)
 
     def check_admission(self):
         reason = self.admission.deferred()
@@ -145,6 +147,7 @@ class Worker:
         log.warning('Subtitle job %s after attempt %s for file %s: %s', status, job.attempts, job.file_id, reason)
 
     def process(self, job):
+        """Return a skip reason, or None after successful publication."""
         video = Path(job.path)
         with self.media.directory(video.parent) as fd:
             initial = subtitle_files.signature(fd, video.name)
@@ -155,13 +158,13 @@ class Worker:
             if not stable:
                 raise Deferred('waiting for stable media')
             if subtitle_files.existing_caption(fd, video):
-                return 'skipped'
+                return 'existing_external_caption'
 
             with subtitle_files.source_file(fd, video.name, initial) as source:
-                track = subgen_client.probe(source, self.config.max_duration)
-                if track is None:
-                    return 'skipped'
-                track_index, duration, offset = track
+                metadata = subgen_client.probe_media(source)
+                if any(stream.get('codec_type') == 'subtitle' for stream in metadata.get('streams', [])):
+                    return 'existing_embedded_caption'
+                track_index, duration, offset = subgen_client.select_audio(metadata, self.config.max_duration)
                 self.check_admission()
                 with TemporaryDirectory(prefix='stash-subtitle-') as scratch:
                     if language is None:
@@ -178,7 +181,7 @@ class Worker:
                                           max_bytes=int(self.config.max_duration * 32_000) + 1_048_576)
                     self.check_source(video, fd, initial)
                     if subtitle_files.existing_caption(fd, video):
-                        return 'skipped'
+                        return 'caption_already_exists'
                     self.check_admission()
                     subtitle_queue.inference_started(self.db, job, time.time())
                     payload = subgen_client.normalize_srt(self.subgen.english(audio, language), offset)
@@ -186,9 +189,14 @@ class Worker:
                 raise Deferred('subtitle worker stopping')
             self.check_source(video, fd, initial)
             output = subtitle_files.stage(self.db, self.media, fd, video, initial, payload)
-        if output is None:
-            return 'skipped'
-        return 'finished' if subtitle_files.publish(self.db, self.media, output) else 'skipped'
+            if output is None:
+                self.check_source(video, fd, initial)
+                return 'caption_already_exists'
+        if not subtitle_files.publish(self.db, self.media, output):
+            with self.media.directory(video.parent) as fd:
+                self.check_source(video, fd, initial)
+            return 'caption_already_exists'
+        return None
 
     def check_source(self, video, fd, initial):
         self.media.check_directory(video.parent, fd)

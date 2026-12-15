@@ -74,11 +74,15 @@ class WorkerTests(unittest.TestCase):
     def job(self):
         return self.db.execute('SELECT status, attempts, language FROM subtitle_jobs WHERE file_id=?', ('1',)).fetchone()
 
-    def synthetic_video(self, *, embedded=False):
+    def skip_reason(self):
+        return self.db.execute('SELECT skip_reason FROM subtitle_jobs WHERE file_id=?', ('1',)).fetchone()[0]
+
+    def synthetic_video(self, *, embedded=False, audio=True):
         if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
             self.skipTest('the development environment does not have FFmpeg')
-        command = ['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=size=32x32:duration=2',
-                   '-f', 'lavfi', '-i', 'sine=frequency=880:duration=2']
+        command = ['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=size=32x32:duration=2']
+        if audio:
+            command.extend(('-f', 'lavfi', '-i', 'sine=frequency=880:duration=2'))
         if embedded:
             source = self.temp / 'embedded.srt'
             source.write_bytes(SRT)
@@ -132,6 +136,7 @@ class WorkerTests(unittest.TestCase):
         self.discover()
         self.worker.run_once()
         self.assertEqual(self.job()[0], 'skipped')
+        self.assertEqual(self.skip_reason(), 'existing_external_caption')
         self.assertEqual(existing.read_text(), 'existing subtitle')
         self.subgen.detect.assert_not_called()
         self.assertFalse(self.caption.exists())
@@ -140,8 +145,37 @@ class WorkerTests(unittest.TestCase):
         self.synthetic_video(embedded=True)
         self.worker.run_once()
         self.assertEqual(self.job()[0], 'skipped')
+        self.assertEqual(self.skip_reason(), 'existing_embedded_caption')
         self.subgen.detect.assert_not_called()
         self.assertFalse(self.caption.exists())
+
+    def test_video_without_audio_records_skip_reason(self):
+        self.synthetic_video(audio=False)
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'skipped')
+        self.assertEqual(self.skip_reason(), 'no_audio')
+        self.subgen.detect.assert_not_called()
+
+    def test_empty_subgen_response_records_skip_reason(self):
+        self.synthetic_video()
+        self.subgen.english.return_value = b''
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'skipped')
+        self.assertEqual(self.skip_reason(), 'no_usable_subtitle_cues')
+        self.assertFalse(self.caption.exists())
+
+    def test_caption_added_during_inference_records_collision(self):
+        self.synthetic_video()
+
+        def english(audio, language):
+            self.caption.write_bytes(b'User caption')
+            return SRT
+
+        self.subgen.english.side_effect = english
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'skipped')
+        self.assertEqual(self.skip_reason(), 'caption_already_exists')
+        self.assertEqual(self.caption.read_bytes(), b'User caption')
 
     def test_delayed_audio_is_extracted_without_padding_and_caption_offset_is_restored(self):
         if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
@@ -151,7 +185,8 @@ class WorkerTests(unittest.TestCase):
                         '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', str(self.video)],
                        check=True, capture_output=True, timeout=15)
         with self.video.open('rb') as source:
-            track, duration, offset = subgen_client.probe(source.fileno(), 60)
+            metadata = subgen_client.probe_media(source.fileno())
+            track, duration, offset = subgen_client.select_audio(metadata, 60)
             audio = self.temp / 'extracted.wav'
             subgen_client.extract(source.fileno(), audio, track, duration=duration + 1)
         with wave.open(str(audio)) as stream:

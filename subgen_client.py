@@ -27,7 +27,9 @@ class SubgenTimeout(SubgenError):
 
 
 class NoSpeech(SubgenError):
-    pass
+    def __init__(self, message, *, reason='no_usable_subtitle_cues'):
+        super().__init__(message)
+        self.reason = reason
 
 
 class Admission:
@@ -133,17 +135,18 @@ class Subgen:
         return body
 
 
-def probe(source, max_duration):
+def probe_media(source):
     result = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json',
                              '-i', f'/proc/self/fd/{source}'], pass_fds=(source,),
                             capture_output=True, check=True, timeout=30)
-    media = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def select_audio(media, max_duration):
     streams = media.get('streams', [])
-    if any(stream.get('codec_type') == 'subtitle' for stream in streams):
-        return None
     audio = [stream for stream in streams if stream.get('codec_type') == 'audio']
     if not audio:
-        raise NoSpeech('video has no audio stream')
+        raise NoSpeech('video has no audio stream', reason='no_audio')
     audio.sort(key=lambda stream: (is_commentary(stream), not stream.get('disposition', {}).get('default')))
     track = audio[0]
     videos = [stream for stream in streams if stream.get('codec_type') == 'video'
