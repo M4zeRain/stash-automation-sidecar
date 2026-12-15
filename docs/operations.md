@@ -35,6 +35,30 @@ worker are alive. The check uses a heartbeat in writable `/tmp` and allows 10
 minutes without progress. It runs independently of Stash and Subgen
 availability.
 
+## Pause subtitle work
+
+Run these commands from the sidecar's Compose project.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance pause backfill
+docker compose exec -T stash-automation python -m subtitle_maintenance status
+docker compose exec -T stash-automation python -m subtitle_maintenance resume
+```
+
+`pause backfill` stops new backfill claims while new imports can still run.
+Use `pause all` for maintenance that needs the entire subtitle queue to drain.
+The active job can finish. `status` reports `draining` until the requested scope
+has no active claim, then `paused`. Staged captions and any Subgen inference
+hold appear separately. The pause persists across container restarts and
+`resume` restores the configured queue behavior.
+
+The worker holds an exclusive lock beside the queue database while running.
+On restart it attempts to recover staged captions before requeuing interrupted
+claims from a previous lock owner without charging an attempt. A Subgen request
+that may still be running keeps inference held through the previous lease.
+Claims created by older releases keep their original lease. For an orderly
+shutdown, pause all subtitle work and wait for `state=paused` and `staged=0`.
+
 ## Troubleshooting
 
 - Check `docker compose logs --tail 100 stash-automation` for the

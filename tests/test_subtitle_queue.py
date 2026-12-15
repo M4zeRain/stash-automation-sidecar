@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import automation
+import subtitle_maintenance
 import subtitle_queue
 
 
@@ -73,6 +74,64 @@ class SubtitleQueueTests(unittest.TestCase):
             subtitle_queue.discover(restarted, [{'files': [existing, new]}], (self.root,), now=now, backfill=True)
             job = subtitle_queue.claim(restarted, now=now, lease_seconds=60)
             self.assertEqual(job.file_id, 'existing')
+
+    def test_operator_pause_drains_backfill_and_keeps_new_imports_eligible(self):
+        self.discover(self.video('oldest', 7), self.video('newest', 9), backfill=True)
+        active = self.claim()
+        self.discover(self.video('oldest', 7), self.video('newest', 9), self.video('new', 11), backfill=True)
+        with closing(automation.database()) as operator:
+            subtitle_queue.set_pause(operator, 'backfill')
+            self.assertIsNone(self.claim())
+            with patch('builtins.print') as output:
+                subtitle_maintenance.report(operator, BASELINE)
+            output.assert_called_once_with('pause=backfill state=draining active=1 active_backfill=1 staged=0')
+            self.assertTrue(subtitle_queue.settle(self.db, active, now=BASELINE, status='finished'))
+            new = self.claim()
+            self.assertEqual(new.file_id, 'new')
+            with patch('builtins.print') as output:
+                subtitle_maintenance.report(operator, BASELINE)
+            output.assert_called_once_with('pause=backfill state=paused active=1 active_backfill=0 staged=0')
+            subtitle_queue.settle(self.db, new, now=BASELINE, status='finished')
+            self.assertIsNone(self.claim())
+            subtitle_queue.set_pause(operator, 'none')
+        self.assertEqual(self.claim().file_id, 'oldest')
+
+    def test_cli_pause_all_persists_without_restarting_worker(self):
+        self.discover(self.video('new', 11), backfill=True)
+        with patch('builtins.print') as output:
+            subtitle_maintenance.main(['pause', 'all'], db_path=automation.DB_PATH)
+        output.assert_called_once_with('pause=all state=paused active=0 active_backfill=0 staged=0')
+        with closing(automation.database()) as restarted:
+            self.assertIsNone(subtitle_queue.claim(restarted, now=BASELINE, lease_seconds=60))
+        with patch('builtins.print'):
+            subtitle_maintenance.main(['resume'], db_path=automation.DB_PATH)
+        self.assertEqual(self.claim().file_id, 'new')
+
+    def test_abandoned_worker_claim_is_refunded_and_remote_hold_is_preserved(self):
+        self.discover(self.video('video', 9), backfill=True)
+        with subtitle_queue.worker_slot(automation.DB_PATH) as previous:
+            job = subtitle_queue.claim(self.db, now=BASELINE, lease_seconds=300, owner=previous)
+            self.assertTrue(subtitle_queue.inference_started(self.db, job, BASELINE))
+            subtitle_queue.record_language(self.db, job, 'en')
+            with self.assertRaises(BlockingIOError), subtitle_queue.worker_slot(automation.DB_PATH):
+                self.fail('second worker obtained the same queue lock')
+            self.assertEqual(subtitle_queue.recover_abandoned(self.db, previous), 0)
+        with subtitle_queue.worker_slot(automation.DB_PATH) as current:
+            self.assertEqual(subtitle_queue.recover_abandoned(self.db, current), 1)
+            self.assertEqual(subtitle_queue.recover_abandoned(self.db, current), 0)
+            self.assertEqual(self.db.execute('SELECT status, attempts, language FROM subtitle_jobs').fetchone(),
+                             ('pending', 0, 'en'))
+            hold, = self.db.execute("SELECT value FROM settings WHERE key='subtitle_subgen_hold_until'").fetchone()
+            self.assertEqual(float(hold), BASELINE + 300)
+            self.assertFalse(subtitle_queue.settle(self.db, job, now=BASELINE + 1, status='finished'))
+
+    def test_legacy_running_claim_is_left_to_its_original_lease(self):
+        self.discover(self.video('video', 9), backfill=True)
+        self.claim()
+        with subtitle_queue.worker_slot(automation.DB_PATH) as owner:
+            self.assertEqual(subtitle_queue.recover_abandoned(self.db, owner), 0)
+            self.assertIsNone(subtitle_queue.claim(self.db, now=BASELINE + 59, lease_seconds=60, owner=owner))
+            self.assertEqual(subtitle_queue.claim(self.db, now=BASELINE + 60, lease_seconds=60, owner=owner).attempts, 2)
 
     def test_backoff_allows_next_job_and_survives_reopen(self):
         newest = self.video('newest', 9)

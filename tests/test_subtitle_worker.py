@@ -350,6 +350,27 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.video.with_suffix('.fr.srt').read_bytes(), SRT)
         self.assertEqual(list(self.folder.glob('.stash-subtitle-*')), [])
 
+    def test_worker_replays_staged_output_before_refunding_previous_owner(self):
+        self.video.write_bytes(b'fixture video')
+        self.discover()
+        with subtitle_queue.worker_slot(automation.DB_PATH) as previous:
+            subtitle_queue.claim(self.db, now=time.time(), lease_seconds=300, owner=previous)
+            with self.media.directory(self.folder) as fd:
+                signature = subtitle_files.signature(fd, self.video.name)
+                self.assertIsNotNone(subtitle_files.stage(self.db, self.media, fd, self.video, signature, SRT))
+        subtitle_queue.set_pause(self.db, 'all')
+        with subtitle_queue.worker_slot(automation.DB_PATH) as current:
+            self.assertEqual(subtitle_queue.recover_abandoned(self.db, current), 0)
+            self.worker.owner = current
+            self.worker.run_once()
+            self.assertEqual(self.job()[:2], ('pending', 0))
+            self.assertEqual(self.caption.read_bytes(), SRT)
+            subtitle_queue.set_pause(self.db, 'none')
+            self.worker.run_once()
+        self.assertEqual(self.job()[:2], ('finished', 1))
+        self.subgen.detect.assert_not_called()
+        self.subgen.english.assert_not_called()
+
     def test_multiple_outputs_cleanup_preserves_edited_caption(self):
         self.embedded_video('eng', 'fre')
         self.use_caption_policy(preferred=('en', 'fr'), match='all')
