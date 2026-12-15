@@ -36,6 +36,51 @@ Before submitting work, the sidecar checks host `MemAvailable` and memory PSI
 model, the lower memory threshold applies. An unknown model state uses the
 sleeping-model threshold.
 
+## Extract embedded captions
+
+Set `AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED=1` to enable extraction and the
+preferred-language policy. For example, add these values to the Compose
+service environment.
+
+```yaml
+AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED: "1"
+AUTOMATION_SUBTITLE_PREFERRED_LANGUAGES: "en,fr"
+AUTOMATION_SUBTITLE_LANGUAGE_MATCH: "all"
+AUTOMATION_SUBTITLE_EXTRACT_NON_PREFERRED: "0"
+AUTOMATION_SUBTITLE_ACCEPT_NON_PREFERRED: "0"
+AUTOMATION_SUBTITLE_ENGLISH_AUDIO_FALLBACK: "1"
+```
+
+By default, English is preferred and `any` requires one preferred language.
+With `all`, every listed language is required. Existing nonempty SRT and VTT
+files count for their named language. `AUTOMATION_SUBTITLE_ACCEPT_NON_PREFERRED=1`
+allows other and unlabelled captions to satisfy `any`. It has no effect on `all`.
+
+The worker exports supported embedded text as external SRT files without
+calling Subgen. Missing or unsupported language tags can be exported unlabelled
+when `AUTOMATION_SUBTITLE_EXTRACT_NON_PREFERRED=1`. That setting also exports
+eligible tracks outside the preference list. The worker preserves existing
+files, leaves forced, commentary and bitmap streams embedded, and uses a unique
+container-default track to resolve same-language duplicates when available.
+If there is no clear choice, it records an ambiguous track.
+
+For missing preferred languages, Subgen can transcribe the detected speech
+language or translate the audio into English. With `any`, the worker tries the
+preferred languages in order and stops when one is covered. For example, with
+`en,fr`, French audio can produce English first. With `all`, it can produce
+both English and French from French audio when both captions are missing.
+
+If none of the preferred languages is achievable, the worker can write an
+English fallback. It records any preferred languages still missing and keeps
+the English file. Set `AUTOMATION_SUBTITLE_ENGLISH_AUDIO_FALLBACK=0` to limit
+inference to transcription in a preferred source language. Extracting a track
+retains its language. Translation of existing or extracted subtitle files needs
+a separate provider outside this workflow.
+
+With extraction off, the existing caption policy and English-only inference
+path remain in use. Local development with extraction needs FFmpeg and the
+`iso-codes` language data package.
+
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `AUTOMATION_SUBTITLES` | `0` | Enable discovery and, with apply mode, the subtitle worker. |

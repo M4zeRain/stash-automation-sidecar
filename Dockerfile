@@ -6,13 +6,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg iso-codes \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY automation.py healthcheck.py subgen_client.py subtitle_files.py subtitle_queue.py subtitle_worker.py .
+COPY automation.py healthcheck.py subgen_client.py subtitle_files.py subtitle_queue.py subtitle_tracks.py subtitle_worker.py .
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=2m --retries=3 \
     CMD ["python", "/app/healthcheck.py"]
