@@ -42,6 +42,7 @@ class CaptionPolicy:
     match: str = 'any'
     extract_non_preferred: bool = False
     accept_non_preferred: bool = False
+    english_audio_fallback: bool = True
 
     @classmethod
     def from_env(cls):
@@ -53,13 +54,20 @@ class CaptionPolicy:
         if match not in ('any', 'all'):
             raise ValueError('AUTOMATION_SUBTITLE_LANGUAGE_MATCH must be any or all')
         return cls(codes, match, switch('AUTOMATION_SUBTITLE_EXTRACT_NON_PREFERRED'),
-                   switch('AUTOMATION_SUBTITLE_ACCEPT_NON_PREFERRED'))
+                   switch('AUTOMATION_SUBTITLE_ACCEPT_NON_PREFERRED'),
+                   switch('AUTOMATION_SUBTITLE_ENGLISH_AUDIO_FALLBACK', '1'))
 
     def missing(self, present):
         if self.match == 'any' and (present.intersection(self.preferred) or (present and self.accept_non_preferred)):
             return ()
         return tuple(code for code in self.preferred if code not in present)
 
+    def inference_targets(self, eligible, present, spoken):
+        targets = tuple(code for code in eligible if code == spoken or (code == 'en' and self.english_audio_fallback))
+        if (not targets and self.english_audio_fallback and spoken not in self.preferred
+                and 'en' not in self.preferred and 'en' not in present):
+            return ('en',)
+        return targets
 
 
 def sidecar_language(video, name):

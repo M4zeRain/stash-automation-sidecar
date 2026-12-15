@@ -226,14 +226,15 @@ class WorkerTests(unittest.TestCase):
         french = self.video.with_suffix('.ru.srt')
         french.write_bytes(b'Existing Russian')
         self.subgen.detect.return_value = 'fr'
-        self.subgen.transcribe.return_value = SRT
+        self.subgen.english.return_value = SRT
         self.worker.run_once()
         self.assertEqual(self.job()[0], 'finished')
         self.assertEqual(french.read_bytes(), b'Existing Russian')
-        self.assertTrue(self.video.with_suffix('.fr.srt').exists())
-        self.assertFalse(self.caption.exists())
-        self.subgen.transcribe.assert_called_once()
-        self.assertEqual(self.subgen.transcribe.call_args.args[1], 'fr')
+        self.assertTrue(self.caption.exists())
+        self.assertFalse(self.video.with_suffix('.fr.srt').exists())
+        self.subgen.english.assert_called_once()
+        self.assertEqual(self.subgen.english.call_args.args[1], 'fr')
+        self.subgen.transcribe.assert_not_called()
 
     def test_all_combines_embedded_and_transcribed_languages(self):
         self.embedded_video('eng', audio=True)
@@ -250,7 +251,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_all_preserves_partial_coverage_and_reports_missing_language(self):
         self.synthetic_video()
-        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        self.use_caption_policy(preferred=('en', 'fr'), match='all', english_audio_fallback=False)
         self.subgen.detect.return_value = 'fr'
         self.subgen.transcribe.return_value = SRT
         self.worker.run_once()
@@ -261,14 +262,49 @@ class WorkerTests(unittest.TestCase):
         self.subgen.transcribe.assert_called_once()
         self.assertEqual(self.subgen.transcribe.call_args.args[1], 'fr')
 
-    def test_nonpreferred_audio_is_not_translated_by_default(self):
+    def test_any_generates_english_from_nonpreferred_audio(self):
         self.synthetic_video()
-        self.use_caption_policy()
-        self.subgen.detect.return_value = 'ru'
+        self.use_caption_policy(preferred=('en', 'fr'))
+        self.subgen.detect.return_value = 'de'
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertTrue(self.caption.exists())
+        self.subgen.english.assert_called_once()
+        self.assertEqual(self.subgen.english.call_args.args[1], 'de')
+        self.subgen.transcribe.assert_not_called()
+
+    def test_all_can_create_english_and_french_from_french_audio(self):
+        self.synthetic_video()
+        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        self.subgen.detect.return_value = 'fr'
+        self.subgen.transcribe.return_value = SRT
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertTrue(self.caption.exists())
+        self.assertTrue(self.video.with_suffix('.fr.srt').exists())
+        self.subgen.english.assert_called_once()
+        self.subgen.transcribe.assert_called_once()
+
+    def test_english_fallback_does_not_count_as_a_french_caption(self):
+        self.synthetic_video()
+        self.use_caption_policy(preferred=('fr',))
+        self.subgen.detect.return_value = 'de'
         self.worker.run_once()
         self.assertEqual(self.skip_reason(), 'preferred_language_unavailable')
-        self.assertFalse(self.caption.exists())
+        self.assertTrue(self.caption.exists())
+        self.assertFalse(self.video.with_suffix('.fr.srt').exists())
+        self.subgen.english.assert_called_once()
         self.subgen.transcribe.assert_not_called()
+
+    def test_any_uses_a_matching_source_language_ranked_before_english(self):
+        self.synthetic_video()
+        self.use_caption_policy(preferred=('fr', 'en'))
+        self.subgen.detect.return_value = 'fr'
+        self.subgen.transcribe.return_value = SRT
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertTrue(self.video.with_suffix('.fr.srt').exists())
+        self.assertFalse(self.caption.exists())
         self.subgen.english.assert_not_called()
 
     def test_duplicate_language_tracks_are_not_guessed(self):
