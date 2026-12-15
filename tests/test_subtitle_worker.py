@@ -92,18 +92,22 @@ class WorkerTests(unittest.TestCase):
         subprocess.run(command, check=True, capture_output=True, timeout=15)
         self.discover()
 
-    def embedded_video(self, *languages, video_start=0, caption_offset=0):
+    def embedded_video(self, *languages, video_start=0, caption_offset=0, audio=False):
         if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
             self.skipTest('the development environment does not have FFmpeg')
         command = ['ffmpeg', '-v', 'error', '-nostdin', '-copyts', '-itsoffset', str(video_start),
                    '-f', 'lavfi', '-i', 'color=size=32x32:duration=2']
+        if audio:
+            command.extend(('-itsoffset', str(video_start), '-f', 'lavfi', '-i', 'sine=frequency=880:duration=2'))
         for index, code in enumerate(languages):
             track = self.temp / f'{index}.srt'
             track.write_bytes(SRT.replace(b'A test caption.', f'Synthetic track {index}.'.encode()))
             command.extend(('-itsoffset', str(video_start + caption_offset), '-i', str(track)))
         command.extend(('-map', '0:v', '-c:v', 'mpeg4', '-c:s', 'srt', '-avoid_negative_ts', 'disabled'))
+        if audio:
+            command.extend(('-map', '1:a', '-c:a', 'aac'))
         for index, code in enumerate(languages):
-            command.extend(('-map', f'{index + 1}:s', f'-metadata:s:s:{index}', f'language={code}',
+            command.extend(('-map', f'{index + 1 + audio}:s', f'-metadata:s:s:{index}', f'language={code}',
                             f'-disposition:s:{index}', '0'))
         subprocess.run([*command, str(self.video)], check=True, capture_output=True, timeout=15)
         self.discover()
@@ -222,38 +226,40 @@ class WorkerTests(unittest.TestCase):
         french = self.video.with_suffix('.ru.srt')
         french.write_bytes(b'Existing Russian')
         self.subgen.detect.return_value = 'fr'
-        self.subgen.subtitles.return_value = SRT
+        self.subgen.transcribe.return_value = SRT
         self.worker.run_once()
         self.assertEqual(self.job()[0], 'finished')
         self.assertEqual(french.read_bytes(), b'Existing Russian')
         self.assertTrue(self.video.with_suffix('.fr.srt').exists())
         self.assertFalse(self.caption.exists())
-        self.subgen.subtitles.assert_called_once()
-        self.assertFalse(self.subgen.subtitles.call_args.kwargs['translate'])
+        self.subgen.transcribe.assert_called_once()
+        self.assertEqual(self.subgen.transcribe.call_args.args[1], 'fr')
 
-    def test_all_transcribes_source_language_and_translates_to_english(self):
-        self.synthetic_video()
-        self.use_caption_policy(preferred=('en', 'fr'), match='all', translate=True)
+    def test_all_combines_embedded_and_transcribed_languages(self):
+        self.embedded_video('eng', audio=True)
+        self.use_caption_policy(preferred=('en', 'fr'), match='all')
         self.subgen.detect.return_value = 'fr'
-        self.subgen.subtitles.return_value = SRT
+        self.subgen.transcribe.return_value = SRT
         self.worker.run_once()
         self.assertEqual(self.job()[0], 'finished')
-        self.assertTrue(self.caption.exists())
+        self.assertIn(b'Synthetic track 0.', self.caption.read_bytes())
         self.assertTrue(self.video.with_suffix('.fr.srt').exists())
-        self.assertEqual([call.kwargs['translate'] for call in self.subgen.subtitles.call_args_list], [True, False])
+        self.subgen.transcribe.assert_called_once()
+        self.assertEqual(self.subgen.transcribe.call_args.args[1], 'fr')
+        self.subgen.english.assert_not_called()
 
     def test_all_preserves_partial_coverage_and_reports_missing_language(self):
         self.synthetic_video()
         self.use_caption_policy(preferred=('en', 'fr'), match='all')
         self.subgen.detect.return_value = 'fr'
-        self.subgen.subtitles.return_value = SRT
+        self.subgen.transcribe.return_value = SRT
         self.worker.run_once()
         self.assertEqual(self.skip_reason(), 'preferred_language_unavailable')
         self.assertFalse(self.caption.exists())
         self.assertTrue(self.video.with_suffix('.fr.srt').exists())
         self.assertIn('Missing preferred captions: en', self.db.execute('SELECT last_error FROM subtitle_jobs').fetchone()[0])
-        self.subgen.subtitles.assert_called_once()
-        self.assertFalse(self.subgen.subtitles.call_args.kwargs['translate'])
+        self.subgen.transcribe.assert_called_once()
+        self.assertEqual(self.subgen.transcribe.call_args.args[1], 'fr')
 
     def test_nonpreferred_audio_is_not_translated_by_default(self):
         self.synthetic_video()
@@ -262,7 +268,8 @@ class WorkerTests(unittest.TestCase):
         self.worker.run_once()
         self.assertEqual(self.skip_reason(), 'preferred_language_unavailable')
         self.assertFalse(self.caption.exists())
-        self.subgen.subtitles.assert_not_called()
+        self.subgen.transcribe.assert_not_called()
+        self.subgen.english.assert_not_called()
 
     def test_duplicate_language_tracks_are_not_guessed(self):
         self.embedded_video('eng', 'en')
@@ -623,7 +630,6 @@ class SubgenClientTests(unittest.TestCase):
             policy = subtitle_worker.Config.from_env().caption_policy
         self.assertEqual(policy.preferred, ('en', 'fr'))
         self.assertEqual(policy.missing({'en'}), ('fr',))
-        self.assertEqual(policy.inference_targets(('en', 'fr'), 'fr'), ('fr',))
         bitmap = {'codec_type': 'subtitle', 'codec_name': 'hdmv_pgs_subtitle', 'tags': {'language': 'en'}}
         forced = {'codec_type': 'subtitle', 'codec_name': 'subrip', 'tags': {'language': 'en'},
                   'disposition': {'forced': 1}}
@@ -673,6 +679,8 @@ class SubgenClientTests(unittest.TestCase):
             self.assertEqual(http.post.call_args.kwargs['params']['task'], 'transcribe')
             self.assertEqual(client.english(audio, 'fr'), SRT)
             self.assertEqual(http.post.call_args.kwargs['params']['task'], 'translate')
+            self.assertEqual(client.transcribe(audio, 'fr'), SRT)
+            self.assertEqual(http.post.call_args.kwargs['params'], {'task': 'transcribe', 'language': 'fr', 'output': 'srt'})
 
     def test_detect_language_and_reject_error_bodies_even_on_http_200(self):
         with TemporaryDirectory() as temp:

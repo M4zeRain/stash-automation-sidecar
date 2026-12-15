@@ -235,30 +235,27 @@ class Worker:
                 language = self.subgen.detect(sample)
                 subtitle_queue.record_language(self.db, job, language)
             spoken = language_code(language) if eligible is not None else language
-            targets = (None,) if eligible is None else self.config.caption_policy.inference_targets(eligible, spoken)
-            if not targets:
+            if eligible is not None and spoken not in eligible:
                 return False
+            code = None if eligible is None else spoken
             audio = scratch / 'audio.flac'
             if eligible is not None:
                 self.renew(job, subgen_client.EXTRACT_TIMEOUT)
             subgen_client.extract(source, audio, track, duration=min(duration + 1, self.config.max_duration),
                                   max_bytes=int(self.config.max_duration * 32_000) + 1_048_576)
-            created = False
-            for code in targets:
-                self.check_source(video, fd, initial)
-                if self.caption_blocked(video, fd, code):
-                    continue
-                self.check_admission()
-                if eligible is not None:
-                    if not self.config.caption_policy.missing(subtitle_files.present_languages(fd, video)):
-                        break
-                    self.renew(job, self.config.asr_timeout)
-                subtitle_queue.inference_started(self.db, job, time.time())
-                body = (self.subgen.english(audio, language) if code is None
-                        else self.subgen.subtitles(audio, language, translate=code == 'en' and spoken != 'en'))
-                payload = subgen_client.normalize_srt(body, offset)
-                created |= self.publish_caption(video, fd, initial, payload, code)
-            return created
+            self.check_source(video, fd, initial)
+            if self.caption_blocked(video, fd, code):
+                return False
+            self.check_admission()
+            if eligible is not None:
+                if not self.config.caption_policy.missing(subtitle_files.present_languages(fd, video)):
+                    return False
+                self.renew(job, self.config.asr_timeout)
+            subtitle_queue.inference_started(self.db, job, time.time())
+            body = (self.subgen.english(audio, language) if code is None
+                    else self.subgen.transcribe(audio, language))
+            payload = subgen_client.normalize_srt(body, offset)
+            return self.publish_caption(video, fd, initial, payload, code)
 
     def caption_blocked(self, video, fd, language):
         return subtitle_files.caption_blocked(fd, video, subtitle_files.caption_path(video, language), language)

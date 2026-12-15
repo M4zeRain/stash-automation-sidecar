@@ -123,10 +123,13 @@ class Subgen:
         raise SubgenError('Subgen did not identify a spoken language')
 
     def english(self, audio, language):
-        return self.subtitles(audio, language, translate=language != 'en')
+        return self._asr(audio, language, task='transcribe' if language == 'en' else 'translate')
 
-    def subtitles(self, audio, language, *, translate):
-        parameters = {'task': 'translate' if translate else 'transcribe', 'language': language, 'output': 'srt'}
+    def transcribe(self, audio, language):
+        return self._asr(audio, language, task='transcribe')
+
+    def _asr(self, audio, language, *, task):
+        parameters = {'task': task, 'language': language, 'output': 'srt'}
         content_type, body = self._upload('/asr', audio, parameters, self.asr_timeout, 'audio/flac')
         if 'json' in content_type or body.lstrip().startswith(b'{'):
             try:
