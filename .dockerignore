@@ -7,4 +7,5 @@
 !subgen_client.py
 !subtitle_files.py
 !subtitle_queue.py
+!subtitle_tracks.py
 !subtitle_worker.py

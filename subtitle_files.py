@@ -10,6 +10,8 @@ import stat
 from typing import NamedTuple
 from uuid import uuid4
 
+from subtitle_tracks import sidecar_language
+
 
 log = logging.getLogger(__name__)
 CAPTION_EXTENSIONS = {'.srt', '.vtt', '.ass', '.ssa', '.sub', '.idx', '.sup', '.smi', '.ttml'}
@@ -29,6 +31,7 @@ class Output(NamedTuple):
     inode: str
     mtime: str
     digest: str
+    caption_language: str | None = None
 
 
 OUTPUT_FIELDS = ', '.join(Output._fields)
@@ -103,6 +106,44 @@ def existing_caption(fd, video):
     return False
 
 
+def present_languages(fd, video):
+    languages = set()
+    for name in os.listdir(fd):
+        language = sidecar_language(video, name)
+        if language is None:
+            continue
+        try:
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(entry.st_mode) and entry.st_size:
+            languages.add(language)
+    return languages
+
+
+def ambiguous_video_stem(fd, video):
+    stem = video.stem.casefold()
+    return any(
+        entry.name != video.name and entry.suffix.casefold() in VIDEO_EXTENSIONS
+        and (entry.stem.casefold() == stem or entry.stem.casefold().startswith(stem + '.'))
+        for entry in map(Path, os.listdir(fd))
+    )
+
+
+def caption_blocked(fd, video, caption, language):
+    if language is None:
+        return existing_caption(fd, video)
+    if sidecar_language(video, caption.name) != language or ambiguous_video_stem(fd, video):
+        return True
+    return any(name.casefold() == caption.name.casefold() or sidecar_language(video, name) == language
+               for name in os.listdir(fd))
+
+
+def caption_path(video, language):
+    suffix = 'en' if language is None else language
+    return video.with_suffix(f'.{suffix}.srt' if suffix else '.srt')
+
+
 def owned(fd, name, output):
     try:
         file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -121,17 +162,21 @@ def same_output(actual, output):
     return stat.S_ISREG(actual.st_mode) and str(actual.st_dev) == output.device and str(actual.st_ino) == output.inode
 
 
-def stage(db, media, fd, video, expected_signature, payload):
+def stage(db, media, fd, video, expected_signature, payload, *, language=None):
     media.check_directory(video.parent, fd)
-    if signature(fd, video.name) != expected_signature or existing_caption(fd, video):
+    target = caption_path(video, language)
+    if signature(fd, video.name) != expected_signature or caption_blocked(fd, video, target, language):
         return None
-    target = video.with_suffix('.en.srt')
     staging_name = f'.stash-subtitle-{uuid4().hex}.tmp'
-    output = Output(str(target), str(video), expected_signature, staging_name, '', '', '', sha256(payload).hexdigest())
+    output = Output(str(target), str(video), expected_signature, staging_name, '', '', '', sha256(payload).hexdigest(),
+                    language)
     with db:
-        db.execute(f'INSERT OR REPLACE INTO subtitle_outputs({OUTPUT_FIELDS}, payload) VALUES (?,?,?,?,?,?,?,?,?)',
-                   (*output, payload))
-    return output
+        result = db.execute(f'''
+            INSERT OR REPLACE INTO subtitle_outputs({OUTPUT_FIELDS}, payload)
+            SELECT ?,?,?,?,?,?,?,?,?,?
+            WHERE NOT EXISTS (SELECT 1 FROM subtitle_outputs WHERE caption_path=? AND published=0)
+        ''', (*output, payload, output.caption_path))
+    return output if result.rowcount else None
 
 
 def materialize(db, fd, output):
@@ -170,13 +215,15 @@ def publish(db, media, output):
     caption = Path(output.caption_path)
     with media.directory(video.parent) as fd:
         published = owned(fd, caption.name, output)
-        if not published and signature(fd, video.name) == output.signature and not existing_caption(fd, video):
+        if (not published and signature(fd, video.name) == output.signature
+                and not caption_blocked(fd, video, caption, output.caption_language)):
             media.check_directory(video.parent, fd)
             if not owned(fd, output.staging_name, output):
                 output = materialize(db, fd, output)
             media.check_directory(video.parent, fd)
             try:
-                if signature(fd, video.name) == output.signature and not existing_caption(fd, video):
+                if (signature(fd, video.name) == output.signature
+                        and not caption_blocked(fd, video, caption, output.caption_language)):
                     os.link(output.staging_name, caption.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError:
                 pass

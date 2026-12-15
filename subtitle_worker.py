@@ -16,6 +16,7 @@ import requests
 import subgen_client
 import subtitle_files
 import subtitle_queue
+from subtitle_tracks import CaptionPolicy, embedded_tracks, language_code, switch
 
 
 log = logging.getLogger('stash-automation.subtitles')
@@ -53,6 +54,7 @@ class Config:
     max_duration: float
     backfill_interval: float
     cleanup_mode: str
+    caption_policy: CaptionPolicy | None = None
 
     @classmethod
     def from_env(cls):
@@ -68,6 +70,7 @@ class Config:
             number('AUTOMATION_SUBTITLE_MAX_DURATION_SECONDS', 14_400, minimum=1),
             number('AUTOMATION_SUBTITLE_BACKFILL_INTERVAL_SECONDS', 900),
             configured_cleanup_mode(),
+            CaptionPolicy.from_env() if switch('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED') else None,
         )
 
 
@@ -97,7 +100,7 @@ class Worker:
         self.maintain_outputs()
         now = time.time()
         hold = self.db.execute("SELECT value FROM settings WHERE key='subtitle_subgen_hold_until'").fetchone()
-        if hold and float(hold[0]) > now:
+        if self.config.caption_policy is None and hold and float(hold[0]) > now:
             return
         lease = self.config.asr_timeout + subgen_client.DETECT_TIMEOUT + 2 * subgen_client.EXTRACT_TIMEOUT + 120
         job = subtitle_queue.claim(self.db, now=now, lease_seconds=lease,
@@ -108,7 +111,7 @@ class Worker:
             skip_reason = self.process(job)
         except (Deferred, subtitle_files.MediaUnavailable, FileNotFoundError) as exc:
             self.defer(job, str(exc))
-        except subgen_client.NoSpeech as exc:
+        except subgen_client.SubtitleSkipped as exc:
             subtitle_queue.settle(self.db, job, now=time.time(), status='skipped',
                                   error=str(exc), skip_reason=exc.reason)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, requests.RequestException) as exc:
@@ -118,6 +121,10 @@ class Worker:
             subtitle_queue.settle(self.db, job, now=time.time(), status=status, skip_reason=skip_reason)
 
     def check_admission(self):
+        if self.config.caption_policy is not None:
+            hold = self.db.execute("SELECT value FROM settings WHERE key='subtitle_subgen_hold_until'").fetchone()
+            if hold and float(hold[0]) > time.time():
+                raise Deferred('waiting for an interrupted Subgen request')
         reason = self.admission.deferred()
         if reason:
             raise Deferred(reason)
@@ -157,46 +164,137 @@ class Worker:
                                                        stable_seconds=self.stable_seconds)
             if not stable:
                 raise Deferred('waiting for stable media')
-            if subtitle_files.existing_caption(fd, video):
+            policy = self.config.caption_policy
+            if policy is None and subtitle_files.existing_caption(fd, video):
                 return 'existing_external_caption'
+            if (policy is not None and not policy.extract_non_preferred
+                    and not policy.missing(subtitle_files.present_languages(fd, video))):
+                return None if self.has_owned_output(video, fd, initial) else 'existing_external_caption'
 
             with subtitle_files.source_file(fd, video.name, initial) as source:
                 metadata = subgen_client.probe_media(source)
+                if policy is not None:
+                    return self.process_captions(job, video, fd, initial, source, metadata, language, policy)
                 if any(stream.get('codec_type') == 'subtitle' for stream in metadata.get('streams', [])):
                     return 'existing_embedded_caption'
-                track_index, duration, offset = subgen_client.select_audio(metadata, self.config.max_duration)
-                self.check_admission()
-                with TemporaryDirectory(prefix='stash-subtitle-') as scratch:
-                    if language is None:
-                        sample = Path(scratch) / 'sample.wav'
-                        sample_start = max(0, min(duration - 30, duration * (0.1, 0.5, 0)[(job.attempts - 1) % 3]))
-                        subgen_client.extract(source, sample, track_index, start=sample_start, duration=30)
-                        self.check_source(video, fd, initial)
-                        self.check_admission()
-                        subtitle_queue.inference_started(self.db, job, time.time())
-                        language = self.subgen.detect(sample)
-                        subtitle_queue.record_language(self.db, job, language)
-                    audio = Path(scratch) / 'audio.flac'
-                    subgen_client.extract(source, audio, track_index, duration=min(duration + 1, self.config.max_duration),
-                                          max_bytes=int(self.config.max_duration * 32_000) + 1_048_576)
+                published = self.infer(job, video, fd, initial, source, metadata, language)
+                return None if published else 'caption_already_exists'
+
+    def process_captions(self, job, video, fd, initial, source, metadata, language, policy):
+        if subtitle_files.ambiguous_video_stem(fd, video):
+            return 'ambiguous_video_basename'
+        created = False
+        present = subtitle_files.present_languages(fd, video)
+        tracks, ambiguous = embedded_tracks(metadata, policy, present)
+        if tracks:
+            start = subgen_client.video_start(metadata)
+            with TemporaryDirectory(prefix='stash-subtitle-') as scratch:
+                for index, (code, track) in enumerate(tracks.items()):
+                    if self.caption_blocked(video, fd, code):
+                        continue
                     self.check_source(video, fd, initial)
-                    if subtitle_files.existing_caption(fd, video):
-                        return 'caption_already_exists'
-                    self.check_admission()
-                    subtitle_queue.inference_started(self.db, job, time.time())
-                    payload = subgen_client.normalize_srt(self.subgen.english(audio, language), offset)
-            if self.stop.is_set():
-                raise Deferred('subtitle worker stopping')
-            self.check_source(video, fd, initial)
-            output = subtitle_files.stage(self.db, self.media, fd, video, initial, payload)
-            if output is None:
+                    self.renew(job, subgen_client.EXTRACT_TIMEOUT)
+                    try:
+                        payload = subgen_client.extract_subtitles(
+                            source, Path(scratch) / f'{index}.srt', track.get('index'), video_offset=start,
+                        )
+                    except subgen_client.SubtitleSkipped:
+                        continue
+                    created |= self.publish_caption(video, fd, initial, payload, code)
+
+        missing = policy.missing(subtitle_files.present_languages(fd, video))
+        eligible = tuple(code for code in missing if code not in ambiguous and not self.caption_blocked(video, fd, code))
+        if eligible:
+            try:
+                created |= self.infer(job, video, fd, initial, source, metadata, language, eligible=eligible)
+            except subgen_client.SubtitleSkipped as exc:
+                raise subgen_client.SubtitleSkipped(f'{exc}. Missing preferred captions: {", ".join(missing)}',
+                                                    reason=exc.reason) from exc
+            missing = policy.missing(subtitle_files.present_languages(fd, video))
+        if missing:
+            reason = 'ambiguous_embedded_caption' if ambiguous.intersection(missing) else 'preferred_language_unavailable'
+            raise subgen_client.SubtitleSkipped(f'Missing preferred captions: {", ".join(missing)}', reason=reason)
+        if created or self.has_owned_output(video, fd, initial):
+            return None
+        return 'existing_external_caption'
+
+    def infer(self, job, video, fd, initial, source, metadata, language, *, eligible=None):
+        track, duration, offset = subgen_client.select_audio(metadata, self.config.max_duration)
+        self.check_admission()
+        with TemporaryDirectory(prefix='stash-subtitle-') as scratch:
+            scratch = Path(scratch)
+            if language is None:
+                sample = scratch / 'sample.wav'
+                sample_start = max(0, min(duration - 30, duration * (0.1, 0.5, 0)[(job.attempts - 1) % 3]))
+                subgen_client.extract(source, sample, track, start=sample_start, duration=30)
                 self.check_source(video, fd, initial)
-                return 'caption_already_exists'
-        if not subtitle_files.publish(self.db, self.media, output):
-            with self.media.directory(video.parent) as fd:
+                self.check_admission()
+                if eligible is not None:
+                    self.renew(job, subgen_client.DETECT_TIMEOUT)
+                subtitle_queue.inference_started(self.db, job, time.time())
+                language = self.subgen.detect(sample)
+                subtitle_queue.record_language(self.db, job, language)
+            spoken = language_code(language) if eligible is not None else language
+            policy = self.config.caption_policy
+            targets = (None,) if eligible is None else policy.inference_targets(
+                eligible, subtitle_files.present_languages(fd, video), spoken,
+            )
+            if not targets:
+                return False
+            audio = scratch / 'audio.flac'
+            if eligible is not None:
+                self.renew(job, subgen_client.EXTRACT_TIMEOUT)
+            subgen_client.extract(source, audio, track, duration=min(duration + 1, self.config.max_duration),
+                                  max_bytes=int(self.config.max_duration * 32_000) + 1_048_576)
+            created = False
+            empty_result = None
+            for code in targets:
                 self.check_source(video, fd, initial)
-            return 'caption_already_exists'
-        return None
+                if self.caption_blocked(video, fd, code):
+                    continue
+                if eligible is not None:
+                    if not policy.missing(subtitle_files.present_languages(fd, video)):
+                        break
+                    self.renew(job, self.config.asr_timeout)
+                self.check_admission()
+                subtitle_queue.inference_started(self.db, job, time.time())
+                use_english = code is None or (code == 'en' and spoken != 'en')
+                body = self.subgen.english(audio, language) if use_english else self.subgen.transcribe(audio, language)
+                try:
+                    payload = subgen_client.normalize_srt(body, offset)
+                except subgen_client.SubtitleSkipped as exc:
+                    empty_result = exc
+                    continue
+                created |= self.publish_caption(video, fd, initial, payload, code)
+            if not created and empty_result is not None:
+                raise empty_result
+            return created
+
+    def caption_blocked(self, video, fd, language):
+        return subtitle_files.caption_blocked(fd, video, subtitle_files.caption_path(video, language), language)
+
+    def renew(self, job, timeout):
+        if self.stop.is_set():
+            raise Deferred('subtitle worker stopping')
+        if not subtitle_queue.renew(self.db, job, now=time.time(), lease_seconds=timeout + 120):
+            raise Deferred('subtitle claim is no longer active')
+
+    def publish_caption(self, video, fd, initial, payload, language):
+        if self.stop.is_set():
+            raise Deferred('subtitle worker stopping')
+        self.check_source(video, fd, initial)
+        output = subtitle_files.stage(self.db, self.media, fd, video, initial, payload, language=language)
+        if output is not None and subtitle_files.publish(self.db, self.media, output):
+            return True
+        self.check_source(video, fd, initial)
+        return False
+
+    def has_owned_output(self, video, fd, initial):
+        rows = self.db.execute(f'''
+            SELECT {subtitle_files.OUTPUT_FIELDS} FROM subtitle_outputs
+            WHERE video_path=? AND signature=? AND published=1
+        ''', (str(video), initial)).fetchall()
+        return any(subtitle_files.owned(fd, Path(row[0]).name, subtitle_files.Output(*row)) for row in rows)
 
     def check_source(self, video, fd, initial):
         self.media.check_directory(video.parent, fd)
