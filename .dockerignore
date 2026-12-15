@@ -8,5 +8,6 @@
 !subtitle_files.py
 !subtitle_maintenance.py
 !subtitle_queue.py
+!subtitle_requeue.py
 !subtitle_tracks.py
 !subtitle_worker.py
