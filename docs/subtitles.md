@@ -48,7 +48,7 @@ AUTOMATION_SUBTITLE_PREFERRED_LANGUAGES: "en,fr"
 AUTOMATION_SUBTITLE_LANGUAGE_MATCH: "all"
 AUTOMATION_SUBTITLE_EXTRACT_NON_PREFERRED: "0"
 AUTOMATION_SUBTITLE_ACCEPT_NON_PREFERRED: "0"
-AUTOMATION_SUBTITLE_TRANSLATE_ENGLISH: "1"
+AUTOMATION_SUBTITLE_TRANSLATE_AUDIO_TO_ENGLISH: "0"
 ```
 
 By default, English is preferred and `any` requires one preferred language.
@@ -64,11 +64,16 @@ files, leaves forced, commentary and bitmap streams embedded, and uses a unique
 container-default track to resolve same-language duplicates when available.
 If there is no clear choice, it records an ambiguous track.
 
-For missing preferred languages, the worker can transcribe the selected audio
-track in its detected language. With English translation enabled, Subgen can
-also translate non-English audio into English. Under `any`, the worker tries the
-first achievable preferred language. Under `all`, it reports any remaining
-unavailable languages and keeps valid captions it already published.
+For missing preferred languages, the worker defaults to transcribing the
+selected audio track when its detected language is preferred. Set
+`AUTOMATION_SUBTITLE_TRANSLATE_AUDIO_TO_ENGLISH=1` to also allow Subgen to
+translate non-English audio into English when English is preferred. Extraction
+retains the original caption language. Subtitle-file translation would require
+a separate provider.
+
+Under `any`, the worker tries the first achievable preferred language. Under
+`all`, it reports any remaining unavailable languages and keeps valid captions
+it already published.
 
 With extraction off, the existing caption policy and English-only inference
 path remain in use. Local development with extraction needs FFmpeg and the

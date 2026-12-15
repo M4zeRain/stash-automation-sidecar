@@ -42,7 +42,7 @@ class CaptionPolicy:
     match: str = 'any'
     extract_non_preferred: bool = False
     accept_non_preferred: bool = False
-    translate: bool = True
+    translate: bool = False
 
     @classmethod
     def from_env(cls):
@@ -55,7 +55,7 @@ class CaptionPolicy:
             raise ValueError('AUTOMATION_SUBTITLE_LANGUAGE_MATCH must be any or all')
         return cls(codes, match, switch('AUTOMATION_SUBTITLE_EXTRACT_NON_PREFERRED'),
                    switch('AUTOMATION_SUBTITLE_ACCEPT_NON_PREFERRED'),
-                   switch('AUTOMATION_SUBTITLE_TRANSLATE_ENGLISH', '1'))
+                   switch('AUTOMATION_SUBTITLE_TRANSLATE_AUDIO_TO_ENGLISH'))
 
     def missing(self, present):
         if self.match == 'any' and (present.intersection(self.preferred) or (present and self.accept_non_preferred)):

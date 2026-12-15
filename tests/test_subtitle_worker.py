@@ -226,13 +226,14 @@ class WorkerTests(unittest.TestCase):
         self.worker.run_once()
         self.assertEqual(self.job()[0], 'finished')
         self.assertEqual(french.read_bytes(), b'Existing Russian')
-        self.assertTrue(self.caption.exists())
+        self.assertTrue(self.video.with_suffix('.fr.srt').exists())
+        self.assertFalse(self.caption.exists())
         self.subgen.subtitles.assert_called_once()
-        self.assertTrue(self.subgen.subtitles.call_args.kwargs['translate'])
+        self.assertFalse(self.subgen.subtitles.call_args.kwargs['translate'])
 
     def test_all_transcribes_source_language_and_translates_to_english(self):
         self.synthetic_video()
-        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        self.use_caption_policy(preferred=('en', 'fr'), match='all', translate=True)
         self.subgen.detect.return_value = 'fr'
         self.subgen.subtitles.return_value = SRT
         self.worker.run_once()
@@ -244,13 +245,24 @@ class WorkerTests(unittest.TestCase):
     def test_all_preserves_partial_coverage_and_reports_missing_language(self):
         self.synthetic_video()
         self.use_caption_policy(preferred=('en', 'fr'), match='all')
-        self.subgen.detect.return_value = 'ru'
+        self.subgen.detect.return_value = 'fr'
         self.subgen.subtitles.return_value = SRT
         self.worker.run_once()
         self.assertEqual(self.skip_reason(), 'preferred_language_unavailable')
-        self.assertTrue(self.caption.exists())
-        self.assertFalse(self.video.with_suffix('.fr.srt').exists())
-        self.assertIn('fr', self.db.execute('SELECT last_error FROM subtitle_jobs').fetchone()[0])
+        self.assertFalse(self.caption.exists())
+        self.assertTrue(self.video.with_suffix('.fr.srt').exists())
+        self.assertIn('Missing preferred captions: en', self.db.execute('SELECT last_error FROM subtitle_jobs').fetchone()[0])
+        self.subgen.subtitles.assert_called_once()
+        self.assertFalse(self.subgen.subtitles.call_args.kwargs['translate'])
+
+    def test_nonpreferred_audio_is_not_translated_by_default(self):
+        self.synthetic_video()
+        self.use_caption_policy()
+        self.subgen.detect.return_value = 'ru'
+        self.worker.run_once()
+        self.assertEqual(self.skip_reason(), 'preferred_language_unavailable')
+        self.assertFalse(self.caption.exists())
+        self.subgen.subtitles.assert_not_called()
 
     def test_duplicate_language_tracks_are_not_guessed(self):
         self.embedded_video('eng', 'en')
@@ -607,7 +619,6 @@ class SubgenClientTests(unittest.TestCase):
             'AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED': 'true',
             'AUTOMATION_SUBTITLE_PREFERRED_LANGUAGES': 'eng,fre',
             'AUTOMATION_SUBTITLE_LANGUAGE_MATCH': 'all',
-            'AUTOMATION_SUBTITLE_TRANSLATE_ENGLISH': 'false',
         }, clear=True):
             policy = subtitle_worker.Config.from_env().caption_policy
         self.assertEqual(policy.preferred, ('en', 'fr'))
