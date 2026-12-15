@@ -49,9 +49,12 @@ def initialize(db):
             published INTEGER NOT NULL DEFAULT 0,
             scan_pending INTEGER NOT NULL DEFAULT 0,
             checked_at REAL NOT NULL DEFAULT 0,
-            missing_since REAL
+            missing_since REAL,
+            caption_language TEXT
         )
     ''')
+    if 'caption_language' not in {row[1] for row in db.execute('PRAGMA table_info(subtitle_outputs)')}:
+        db.execute('ALTER TABLE subtitle_outputs ADD COLUMN caption_language TEXT')
 
 
 def discover(db, scenes, roots, *, now, backfill):
@@ -115,6 +118,16 @@ def claim(db, *, now, lease_seconds, backfill_interval=0):
             RETURNING file_id, path, claim_token, attempts
         ''', (now + lease_seconds, uuid4().hex, now, now, now - backfill_interval, now)).fetchall()
     return Claim(*rows[0]) if rows else None
+
+
+def renew(db, job, *, now, lease_seconds):
+    """Keep the original claim live for the next bounded subprocess or request."""
+    with db:
+        result = db.execute('''
+            UPDATE subtitle_jobs SET lease_until=max(lease_until, ?)
+            WHERE file_id=? AND status='running' AND claim_token=? AND lease_until>?
+        ''', (now + lease_seconds, job.file_id, job.token, now))
+    return result.rowcount == 1
 
 
 def settle(db, job, *, now, status, retry_at=0, error=None, count_attempt=True, skip_reason=None):

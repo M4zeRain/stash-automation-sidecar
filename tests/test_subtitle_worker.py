@@ -18,6 +18,7 @@ import automation
 import subgen_client
 import subtitle_files
 import subtitle_queue
+from subtitle_tracks import CaptionPolicy, embedded_tracks
 import subtitle_worker
 
 
@@ -91,6 +92,25 @@ class WorkerTests(unittest.TestCase):
         subprocess.run(command, check=True, capture_output=True, timeout=15)
         self.discover()
 
+    def embedded_video(self, *languages, video_start=0, caption_offset=0):
+        if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
+            self.skipTest('the development environment does not have FFmpeg')
+        command = ['ffmpeg', '-v', 'error', '-nostdin', '-copyts', '-itsoffset', str(video_start),
+                   '-f', 'lavfi', '-i', 'color=size=32x32:duration=2']
+        for index, code in enumerate(languages):
+            track = self.temp / f'{index}.srt'
+            track.write_bytes(SRT.replace(b'A test caption.', f'Synthetic track {index}.'.encode()))
+            command.extend(('-itsoffset', str(video_start + caption_offset), '-i', str(track)))
+        command.extend(('-map', '0:v', '-c:v', 'mpeg4', '-c:s', 'srt', '-avoid_negative_ts', 'disabled'))
+        for index, code in enumerate(languages):
+            command.extend(('-map', f'{index + 1}:s', f'-metadata:s:s:{index}', f'language={code}',
+                            f'-disposition:s:{index}', '0'))
+        subprocess.run([*command, str(self.video)], check=True, capture_output=True, timeout=15)
+        self.discover()
+
+    def use_caption_policy(self, **options):
+        self.worker.config = replace(self.config, caption_policy=CaptionPolicy(**options))
+
     def test_worker_extracts_audio_and_publishes_without_altering_video(self):
         self.synthetic_video()
         before = sha256(self.video.read_bytes()).digest()
@@ -148,6 +168,187 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.skip_reason(), 'existing_embedded_caption')
         self.subgen.detect.assert_not_called()
         self.assertFalse(self.caption.exists())
+
+    def test_extracts_preferred_and_optional_languages_without_inference(self):
+        self.embedded_video('eng', 'rus')
+        self.use_caption_policy(extract_non_preferred=True)
+        checksum = sha256(self.video.read_bytes()).digest()
+        self.admission.deferred.return_value = 'host memory metrics unavailable'
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertIn(b'Synthetic track 0.', self.caption.read_bytes())
+        self.assertIn(b'Synthetic track 1.', self.video.with_suffix('.ru.srt').read_bytes())
+        self.assertEqual(sha256(self.video.read_bytes()).digest(), checksum)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM subtitle_outputs WHERE published=1').fetchone(), (2,))
+        self.admission.deferred.assert_not_called()
+        self.subgen.detect.assert_not_called()
+        automation.queue_caption_scans(self.db)
+        self.assertEqual(self.db.execute("SELECT kind, target FROM tasks").fetchall(),
+                         [('caption_scan', str(self.folder))])
+
+    def test_embedded_track_uses_video_timeline_with_delayed_cues(self):
+        self.embedded_video('eng', video_start=2, caption_offset=0.5)
+        self.use_caption_policy()
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertIn(b'00:00:00,600 --> 00:00:01,500', self.caption.read_bytes())
+
+    def test_any_matching_external_caption_covers_preferred_languages(self):
+        self.embedded_video('rus')
+        self.use_caption_policy(preferred=('en', 'fr'))
+        french = self.video.with_suffix('.fr.vtt')
+        french.write_bytes(b'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nTest\n')
+        self.worker.run_once()
+        self.assertEqual(self.skip_reason(), 'existing_external_caption')
+        self.assertFalse(self.video.with_suffix('.ru.srt').exists())
+        self.assertFalse(self.caption.exists())
+        self.subgen.detect.assert_not_called()
+
+    def test_all_matching_languages_extracts_only_missing_language(self):
+        self.embedded_video('eng', 'fre')
+        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        existing = self.video.with_suffix('.eng.vtt')
+        existing.write_bytes(b'User English caption')
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertEqual(existing.read_bytes(), b'User English caption')
+        self.assertFalse(self.caption.exists())
+        self.assertIn(b'Synthetic track 1.', self.video.with_suffix('.fr.srt').read_bytes())
+        self.subgen.detect.assert_not_called()
+
+    def test_nonpreferred_external_caption_does_not_prevent_fallback(self):
+        self.synthetic_video()
+        self.use_caption_policy(preferred=('en', 'fr'))
+        french = self.video.with_suffix('.ru.srt')
+        french.write_bytes(b'Existing Russian')
+        self.subgen.detect.return_value = 'fr'
+        self.subgen.subtitles.return_value = SRT
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertEqual(french.read_bytes(), b'Existing Russian')
+        self.assertTrue(self.caption.exists())
+        self.subgen.subtitles.assert_called_once()
+        self.assertTrue(self.subgen.subtitles.call_args.kwargs['translate'])
+
+    def test_all_transcribes_source_language_and_translates_to_english(self):
+        self.synthetic_video()
+        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        self.subgen.detect.return_value = 'fr'
+        self.subgen.subtitles.return_value = SRT
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertTrue(self.caption.exists())
+        self.assertTrue(self.video.with_suffix('.fr.srt').exists())
+        self.assertEqual([call.kwargs['translate'] for call in self.subgen.subtitles.call_args_list], [True, False])
+
+    def test_all_preserves_partial_coverage_and_reports_missing_language(self):
+        self.synthetic_video()
+        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        self.subgen.detect.return_value = 'ru'
+        self.subgen.subtitles.return_value = SRT
+        self.worker.run_once()
+        self.assertEqual(self.skip_reason(), 'preferred_language_unavailable')
+        self.assertTrue(self.caption.exists())
+        self.assertFalse(self.video.with_suffix('.fr.srt').exists())
+        self.assertIn('fr', self.db.execute('SELECT last_error FROM subtitle_jobs').fetchone()[0])
+
+    def test_duplicate_language_tracks_are_not_guessed(self):
+        self.embedded_video('eng', 'en')
+        self.use_caption_policy()
+        self.worker.run_once()
+        self.assertEqual(self.skip_reason(), 'ambiguous_embedded_caption')
+        self.assertFalse(self.caption.exists())
+        self.subgen.detect.assert_not_called()
+
+    def test_unlabelled_track_is_exported_only_as_unknown(self):
+        self.embedded_video('und')
+        self.use_caption_policy(extract_non_preferred=True, accept_non_preferred=True)
+        self.worker.run_once()
+        self.assertTrue(self.video.with_suffix('.srt').exists())
+        self.assertFalse(self.caption.exists())
+        self.subgen.detect.assert_not_called()
+
+    def test_embedded_extraction_respects_an_ambiguous_stem(self):
+        self.embedded_video('eng')
+        self.use_caption_policy()
+        self.video.with_suffix('.other.mkv').touch()
+        self.worker.run_once()
+        self.assertEqual(self.skip_reason(), 'ambiguous_video_basename')
+        self.assertFalse(self.caption.exists())
+
+    def test_recovers_multiple_staged_subtitles_and_keeps_user_replacement(self):
+        self.video.write_bytes(b'synthetic media')
+        with self.media.directory(self.folder) as fd:
+            signature = subtitle_files.signature(fd, self.video.name)
+            english = subtitle_files.stage(self.db, self.media, fd, self.video, signature, SRT, language='en')
+            french = subtitle_files.stage(self.db, self.media, fd, self.video, signature, SRT, language='fr')
+            self.assertIsNone(subtitle_files.stage(self.db, self.media, fd, self.video, signature, SRT, language='fr'))
+            subtitle_files.materialize(self.db, fd, english)
+        self.assertIsNotNone(french)
+        user_caption = self.video.with_suffix('.en.vtt')
+        user_caption.write_bytes(b'User caption installed during restart')
+        with closing(automation.database()) as restarted:
+            self.worker.db = restarted
+            self.worker.maintain_outputs()
+        self.assertEqual(user_caption.read_bytes(), b'User caption installed during restart')
+        self.assertFalse(self.caption.exists())
+        self.assertEqual(self.video.with_suffix('.fr.srt').read_bytes(), SRT)
+        self.assertEqual(list(self.folder.glob('.stash-subtitle-*')), [])
+
+    def test_multiple_outputs_cleanup_preserves_edited_caption(self):
+        self.embedded_video('eng', 'fre')
+        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        self.worker.config = replace(self.worker.config, cleanup_mode='srt-and-directory')
+        self.worker.run_once()
+        french = self.video.with_suffix('.fr.srt')
+        french.write_bytes(b'User edit')
+        self.video.unlink()
+        with patch.object(subtitle_worker, 'time') as clock:
+            clock.time.side_effect = [1000, 1300]
+            self.worker.maintain_outputs()
+            self.worker.maintain_outputs()
+        self.assertFalse(self.caption.exists())
+        self.assertEqual(french.read_bytes(), b'User edit')
+        self.assertEqual(list(self.folder.iterdir()), [french])
+
+    def test_conversion_failure_retries_without_replacing_completed_language(self):
+        self.embedded_video('eng', 'fre')
+        self.use_caption_policy(preferred=('en', 'fr'), match='all')
+        with patch.object(subgen_client, 'extract_subtitles', side_effect=[
+            SRT, subprocess.CalledProcessError(1, ['ffmpeg']),
+        ]):
+            self.worker.run_once()
+        self.assertEqual(self.job()[0], 'pending')
+        english = self.caption.stat()
+        with self.db:
+            self.db.execute('UPDATE subtitle_jobs SET retry_at=0')
+        extract = subgen_client.extract_subtitles
+        with patch.object(subgen_client, 'extract_subtitles', wraps=extract) as convert:
+            self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        convert.assert_called_once()
+        self.assertEqual(self.caption.stat().st_ino, english.st_ino)
+        self.assertEqual(self.caption.stat().st_mtime_ns, english.st_mtime_ns)
+
+    def test_staged_captions_cannot_publish_after_media_changes(self):
+        self.video.write_bytes(b'original media')
+        with self.media.directory(self.folder) as fd:
+            signature = subtitle_files.signature(fd, self.video.name)
+            for language in ('en', 'fr'):
+                subtitle_files.stage(self.db, self.media, fd, self.video, signature, SRT, language=language)
+        self.video.write_bytes(b'replacement media')
+        self.worker.maintain_outputs()
+        self.assertEqual(list(self.folder.iterdir()), [self.video])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM subtitle_outputs').fetchone(), (0,))
+
+    def test_caption_language_migration_preserves_legacy_records(self):
+        self.published()
+        with self.db:
+            self.db.execute('ALTER TABLE subtitle_outputs DROP COLUMN caption_language')
+        with closing(automation.database()) as upgraded:
+            row = upgraded.execute('SELECT caption_path, published, caption_language FROM subtitle_outputs').fetchone()
+        self.assertEqual(row, (str(self.caption), 1, None))
+        self.assertEqual(self.caption.read_bytes(), SRT)
 
     def test_video_without_audio_records_skip_reason(self):
         self.synthetic_video(audio=False)
@@ -401,6 +602,22 @@ class WorkerTests(unittest.TestCase):
 
 
 class SubgenClientTests(unittest.TestCase):
+    def test_policy_configuration_and_track_eligibility(self):
+        with patch.dict(os.environ, {
+            'AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED': 'true',
+            'AUTOMATION_SUBTITLE_PREFERRED_LANGUAGES': 'eng,fre',
+            'AUTOMATION_SUBTITLE_LANGUAGE_MATCH': 'all',
+            'AUTOMATION_SUBTITLE_TRANSLATE_ENGLISH': 'false',
+        }, clear=True):
+            policy = subtitle_worker.Config.from_env().caption_policy
+        self.assertEqual(policy.preferred, ('en', 'fr'))
+        self.assertEqual(policy.missing({'en'}), ('fr',))
+        self.assertEqual(policy.inference_targets(('en', 'fr'), 'fr'), ('fr',))
+        bitmap = {'codec_type': 'subtitle', 'codec_name': 'hdmv_pgs_subtitle', 'tags': {'language': 'en'}}
+        forced = {'codec_type': 'subtitle', 'codec_name': 'subrip', 'tags': {'language': 'en'},
+                  'disposition': {'forced': 1}}
+        self.assertEqual(embedded_tracks({'streams': [bitmap, forced]}, policy, set()), ({}, set()))
+
     def test_uses_host_memory_and_psi_with_a_non_waking_status_request(self):
         with TemporaryDirectory() as temp:
             meminfo = Path(temp) / 'meminfo'

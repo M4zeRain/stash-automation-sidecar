@@ -26,7 +26,7 @@ class SubgenTimeout(SubgenError):
     pass
 
 
-class NoSpeech(SubgenError):
+class SubtitleSkipped(SubgenError):
     def __init__(self, message, *, reason='no_usable_subtitle_cues'):
         super().__init__(message)
         self.reason = reason
@@ -123,7 +123,10 @@ class Subgen:
         raise SubgenError('Subgen did not identify a spoken language')
 
     def english(self, audio, language):
-        parameters = {'task': 'transcribe' if language == 'en' else 'translate', 'language': language, 'output': 'srt'}
+        return self.subtitles(audio, language, translate=language != 'en')
+
+    def subtitles(self, audio, language, *, translate):
+        parameters = {'task': 'translate' if translate else 'transcribe', 'language': language, 'output': 'srt'}
         content_type, body = self._upload('/asr', audio, parameters, self.asr_timeout, 'audio/flac')
         if 'json' in content_type or body.lstrip().startswith(b'{'):
             try:
@@ -146,24 +149,29 @@ def select_audio(media, max_duration):
     streams = media.get('streams', [])
     audio = [stream for stream in streams if stream.get('codec_type') == 'audio']
     if not audio:
-        raise NoSpeech('video has no audio stream', reason='no_audio')
+        raise SubtitleSkipped('video has no audio stream', reason='no_audio')
     audio.sort(key=lambda stream: (is_commentary(stream), not stream.get('disposition', {}).get('default')))
     track = audio[0]
-    videos = [stream for stream in streams if stream.get('codec_type') == 'video'
-              and not stream.get('disposition', {}).get('attached_pic')]
-    if not videos:
-        raise SubgenError('file has no video stream')
     duration = float(media.get('format', {}).get('duration', track.get('duration', 'nan')))
     if not math.isfinite(duration) or not 0 < duration <= max_duration:
         raise SubgenError('media duration unavailable or outside configured subtitle limit')
     audio_start = float(track.get('start_time', 0))
-    video_start = float(videos[0].get('start_time', 0))
-    offset = audio_start - video_start
+    offset = audio_start - video_start(media)
     if not math.isfinite(offset) or abs(offset) >= duration:
         raise SubgenError('invalid audio timestamp offset')
     if not isinstance(track.get('index'), int):
         raise SubgenError('FFprobe did not identify an audio stream index')
     return track['index'], duration, offset
+
+
+def video_start(media):
+    for stream in media.get('streams', []):
+        if stream.get('codec_type') == 'video' and not stream.get('disposition', {}).get('attached_pic'):
+            start = float(stream.get('start_time', 0))
+            if math.isfinite(start):
+                return start
+            raise SubgenError('invalid video start timestamp')
+    raise SubgenError('file has no video stream')
 
 
 def is_commentary(stream):
@@ -183,6 +191,18 @@ def extract(source, output, track, *, start=0, duration, max_bytes=None):
         raise SubgenError('extracted audio reached its upload size limit')
 
 
+def extract_subtitles(source, output, track, *, video_offset):
+    if not isinstance(track, int) or track < 0:
+        raise SubgenError('FFprobe did not identify a subtitle stream index')
+    command = ['ffmpeg', '-v', 'error', '-nostdin', '-n', '-copyts', '-i', f'/proc/self/fd/{source}',
+               '-map', f'0:{track}', '-c:s', 'srt', '-avoid_negative_ts', 'disabled',
+               '-fs', str(MAX_SRT_BYTES), str(output)]
+    subprocess.run(command, pass_fds=(source,), capture_output=True, check=True, timeout=EXTRACT_TIMEOUT)
+    if output.stat().st_size >= MAX_SRT_BYTES:
+        raise SubgenError('extracted SRT reached its size limit')
+    return normalize_srt(output.read_bytes(), -video_offset, source='Embedded subtitle extraction')
+
+
 def _milliseconds(parts):
     hours, minutes, seconds, millis = map(int, parts)
     return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
@@ -195,10 +215,10 @@ def _timestamp(value):
     return f'{hours:02}:{minutes:02}:{seconds:02},{millis:03}'
 
 
-def normalize_srt(body, offset):
+def normalize_srt(body, offset, *, source='Subgen'):
     text = body.decode('utf-8-sig').replace('\r\n', '\n').strip()
     if not text:
-        raise NoSpeech('Subgen returned no subtitle cues')
+        raise SubtitleSkipped(f'{source} returned no subtitle cues')
     cues = []
     invalid_intervals = 0
     delta = round(offset * 1000)
@@ -206,7 +226,7 @@ def normalize_srt(body, offset):
         lines = block.splitlines()
         times = SRT_RANGE.fullmatch(lines[1]) if len(lines) >= 3 else None
         if not times or not lines[0].isdigit() or not ''.join(lines[2:]).strip():
-            raise SubgenError('Subgen returned malformed SRT')
+            raise SubgenError(f'{source} returned malformed SRT')
         start = _milliseconds(times.groups()[:4]) + delta
         end = _milliseconds(times.groups()[4:]) + delta
         if end <= start:
@@ -216,11 +236,11 @@ def normalize_srt(body, offset):
             cues.append('\n'.join([str(len(cues) + 1), f'{_timestamp(max(0, start))} --> {_timestamp(end)}', *lines[2:]]))
     if not cues:
         if invalid_intervals:
-            raise SubgenError('Subgen returned invalid subtitle intervals and no usable cues')
-        raise NoSpeech('Subgen returned no subtitle cues on the video timeline')
+            raise SubgenError(f'{source} returned invalid subtitle intervals and no usable cues')
+        raise SubtitleSkipped(f'{source} returned no subtitle cues on the video timeline')
     result = ('\n\n'.join(cues) + '\n').encode('utf-8')
     if len(result) > MAX_SRT_BYTES:
         raise SubgenError('SRT exceeded the size limit')
     if invalid_intervals:
-        log.warning('Discarded %d Subgen subtitle cue(s) with non-positive duration', invalid_intervals)
+        log.warning('Discarded %d %s subtitle cue(s) with non-positive duration', invalid_intervals, source)
     return result
