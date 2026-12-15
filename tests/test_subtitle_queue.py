@@ -191,3 +191,27 @@ class SubtitleQueueTests(unittest.TestCase):
             with closing(automation.database()) as upgraded:
                 self.assertEqual(upgraded.execute('SELECT kind, status FROM tasks').fetchall(), [('backup', 'pending')])
                 self.assertEqual(upgraded.execute('SELECT count(*) FROM subtitle_jobs').fetchone()[0], 0)
+
+    def test_skip_reason_upgrade_preserves_old_skips_and_clears_on_media_change(self):
+        video = self.video('video', 9)
+        self.discover(video, backfill=True)
+        job = self.claim()
+        subtitle_queue.settle(self.db, job, now=BASELINE, status='skipped',
+                              skip_reason='no_usable_subtitle_cues', error='Subgen returned no subtitle cues')
+        with self.db:
+            self.db.execute('ALTER TABLE subtitle_jobs DROP COLUMN skip_reason')
+        with closing(automation.database()) as upgraded:
+            self.assertEqual(upgraded.execute(
+                'SELECT status, last_error, skip_reason FROM subtitle_jobs'
+            ).fetchone(), ('skipped', 'Subgen returned no subtitle cues', None))
+
+        changed = self.video('video', 9, size=200)
+        self.discover(changed, backfill=True)
+        job = self.claim()
+        subtitle_queue.settle(self.db, job, now=BASELINE, status='skipped', skip_reason='existing_embedded_caption')
+        self.discover(changed, backfill=True)
+        self.assertEqual(self.db.execute('SELECT skip_reason FROM subtitle_jobs').fetchone(),
+                         ('existing_embedded_caption',))
+        self.discover(self.video('video', 9, size=300), backfill=True)
+        self.assertEqual(self.db.execute('SELECT status, skip_reason FROM subtitle_jobs').fetchone(),
+                         ('pending', None))
