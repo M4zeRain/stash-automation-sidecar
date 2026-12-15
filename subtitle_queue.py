@@ -1,6 +1,8 @@
 """Persistent subtitle candidates and claims in the sidecar's state database."""
 
+from contextlib import contextmanager
 from datetime import datetime
+import fcntl
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
@@ -11,6 +13,16 @@ class Claim(NamedTuple):
     path: str
     token: str
     attempts: int
+
+
+@contextmanager
+def worker_slot(db_path):
+    """Hold the queue's OS lock until the worker exits."""
+    db_path = Path(db_path).resolve()
+    lock_path = db_path.with_name(db_path.name + '.subtitle.lock')
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield uuid4().hex
 
 
 def initialize(db):
@@ -32,7 +44,10 @@ def initialize(db):
         )
     ''')
     columns = {row[1] for row in db.execute('PRAGMA table_info(subtitle_jobs)')}
-    for name, kind in (('language', 'TEXT'), ('signature', 'TEXT'), ('stable_since', 'REAL'), ('skip_reason', 'TEXT')):
+    for name, kind in (
+        ('language', 'TEXT'), ('signature', 'TEXT'), ('stable_since', 'REAL'), ('skip_reason', 'TEXT'),
+        ('claim_owner', 'TEXT'), ('inference_pending', 'INTEGER NOT NULL DEFAULT 0'),
+    ):
         if name not in columns:
             db.execute(f'ALTER TABLE subtitle_jobs ADD COLUMN {name} {kind}')
     db.execute('''
@@ -93,22 +108,27 @@ def discover(db, scenes, roots, *, now, backfill):
         db.executemany('''
             UPDATE subtitle_jobs SET path=?, imported_at=?, modified_at=?, size=?, backfill=?,
                 status='pending', attempts=0, retry_at=0, lease_until=0, claim_token=NULL, last_error=NULL,
-                language=NULL, signature=NULL, stable_since=NULL, skip_reason=NULL
-            WHERE file_id=? AND (status != 'running' OR lease_until <= ?)
+                language=NULL, signature=NULL, stable_since=NULL, skip_reason=NULL,
+                claim_owner=NULL, inference_pending=0
+            WHERE file_id=? AND (status != 'running' OR (claim_owner IS NULL AND lease_until <= ?))
                 AND (path, imported_at, modified_at, size) != (?, ?, ?, ?)
         ''', ((*video, video[1] <= cutoff, file_id, now, *video) for file_id, video in files.items()))
 
 
-def claim(db, *, now, lease_seconds, backfill_interval=0):
+def claim(db, *, now, lease_seconds, backfill_interval=0, owner=None):
     """Claim the newest eligible job if no worker already holds a live claim."""
     with db:
         rows = db.execute('''
-            UPDATE subtitle_jobs SET status='running', attempts=attempts+1, lease_until=?, claim_token=?
+            UPDATE subtitle_jobs SET status='running', attempts=attempts+1, lease_until=?, claim_token=?,
+                claim_owner=?, inference_pending=0
             WHERE file_id = (
                 SELECT file_id FROM subtitle_jobs
                 WHERE listed=1 AND retry_at <= ?
-                    AND (status='pending' OR (status='running' AND lease_until <= ?))
+                    AND (status='pending' OR (status='running' AND lease_until <= ?
+                        AND (claim_owner IS NULL OR claim_owner=?)))
+                    AND COALESCE((SELECT value FROM settings WHERE key='subtitle_pause'), 'none') != 'all'
                     AND (backfill=0 OR ((SELECT value FROM settings WHERE key='subtitle_backfill')='1'
+                        AND COALESCE((SELECT value FROM settings WHERE key='subtitle_pause'), 'none') != 'backfill'
                         AND COALESCE((SELECT CAST(value AS REAL) FROM settings WHERE key='subtitle_backfill_at'), 0) <= ?))
                     AND NOT EXISTS (SELECT 1 FROM subtitle_outputs WHERE published=0 AND video_path=subtitle_jobs.path)
                 ORDER BY imported_at DESC, file_id LIMIT 1
@@ -116,7 +136,7 @@ def claim(db, *, now, lease_seconds, backfill_interval=0):
                 SELECT 1 FROM subtitle_jobs WHERE status='running' AND lease_until > ?
             )
             RETURNING file_id, path, claim_token, attempts
-        ''', (now + lease_seconds, uuid4().hex, now, now, now - backfill_interval, now)).fetchall()
+        ''', (now + lease_seconds, uuid4().hex, owner, now, now, owner, now - backfill_interval, now)).fetchall()
     return Claim(*rows[0]) if rows else None
 
 
@@ -139,7 +159,7 @@ def settle(db, job, *, now, status, retry_at=0, error=None, count_attempt=True, 
     with db:
         result = db.execute('''
             UPDATE subtitle_jobs SET status=?, retry_at=?, last_error=?, skip_reason=?, lease_until=0, claim_token=NULL,
-                attempts=attempts-?
+                attempts=attempts-?, claim_owner=NULL, inference_pending=0
             WHERE file_id=? AND status='running' AND claim_token=? AND lease_until > ?
         ''', (status, retry_at, error, skip_reason, int(not count_attempt), job.file_id, job.token, now))
     return result.rowcount == 1
@@ -161,11 +181,64 @@ def observe(db, job, signature, *, now, stable_seconds):
 
 def inference_started(db, job, now):
     with db:
+        result = db.execute('''
+            UPDATE subtitle_jobs SET inference_pending=1
+            WHERE file_id=? AND status='running' AND claim_token=? AND lease_until > ?
+        ''', (job.file_id, job.token, now))
+        if not result.rowcount:
+            return False
         db.execute('''
             INSERT INTO settings(key, value)
             SELECT 'subtitle_backfill_at', ? FROM subtitle_jobs WHERE file_id=? AND claim_token=? AND backfill=1
             ON CONFLICT(key) DO UPDATE SET value=excluded.value
         ''', (str(now), job.file_id, job.token))
+    return True
+
+
+def inference_finished(db, job):
+    with db:
+        db.execute('UPDATE subtitle_jobs SET inference_pending=0 WHERE file_id=? AND claim_token=?',
+                   (job.file_id, job.token))
+
+
+def hold_inference(db, until):
+    db.execute('''
+        INSERT INTO settings(key, value) VALUES ('subtitle_subgen_hold_until', ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        WHERE CAST(settings.value AS REAL) < CAST(excluded.value AS REAL)
+    ''', (str(until),))
+
+
+def recover_abandoned(db, owner):
+    """Recover previous lock owners after attempting to replay their staged captions."""
+    abandoned = db.execute('''
+        SELECT file_id, inference_pending, lease_until FROM subtitle_jobs
+        WHERE status='running' AND claim_owner IS NOT NULL AND claim_owner != ?
+            AND NOT EXISTS (SELECT 1 FROM subtitle_outputs WHERE published=0 AND video_path=subtitle_jobs.path)
+    ''', (owner,)).fetchall()
+    if not abandoned:
+        return 0
+    with db:
+        hold_until = max((until for _, pending, until in abandoned if pending), default=0)
+        if hold_until:
+            # The previous worker is gone, but a request it submitted may still run.
+            hold_inference(db, hold_until)
+        db.executemany('''
+            UPDATE subtitle_jobs SET status='pending', attempts=max(attempts-1, 0), retry_at=0,
+                lease_until=0, claim_token=NULL, claim_owner=NULL, inference_pending=0
+            WHERE file_id=?
+        ''', ((file_id,) for file_id, _, _ in abandoned))
+    return len(abandoned)
+
+
+def set_pause(db, scope):
+    if scope not in ('none', 'backfill', 'all'):
+        raise ValueError(f'Invalid subtitle pause scope: {scope}')
+    with db:
+        db.execute('''
+            INSERT INTO settings(key, value) VALUES ('subtitle_pause', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        ''', (scope,))
 
 
 def record_language(db, job, language):

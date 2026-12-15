@@ -79,7 +79,7 @@ class Deferred(RuntimeError):
 
 
 class Worker:
-    def __init__(self, db, media, config, admission, subgen, stop, *, stable_seconds, cleanup_grace):
+    def __init__(self, db, media, config, admission, subgen, stop, *, stable_seconds, cleanup_grace, owner=None):
         self.db = db
         self.media = media
         self.config = config
@@ -88,6 +88,7 @@ class Worker:
         self.stop = stop
         self.stable_seconds = stable_seconds
         self.cleanup_grace = cleanup_grace
+        self.owner = owner
 
     def run_once(self):
         if self.stop.is_set():
@@ -98,13 +99,17 @@ class Worker:
                     self.db.execute('UPDATE subtitle_outputs SET missing_since=NULL WHERE missing_since IS NOT NULL')
             return
         self.maintain_outputs()
+        if self.owner is not None:
+            recovered = subtitle_queue.recover_abandoned(self.db, self.owner)
+            if recovered:
+                log.info('Recovered %d abandoned subtitle claims', recovered)
         now = time.time()
         hold = self.db.execute("SELECT value FROM settings WHERE key='subtitle_subgen_hold_until'").fetchone()
         if self.config.caption_policy is None and hold and float(hold[0]) > now:
             return
         lease = self.config.asr_timeout + subgen_client.DETECT_TIMEOUT + 2 * subgen_client.EXTRACT_TIMEOUT + 120
         job = subtitle_queue.claim(self.db, now=now, lease_seconds=lease,
-                                   backfill_interval=self.config.backfill_interval)
+                                   backfill_interval=self.config.backfill_interval, owner=self.owner)
         if job is None:
             return
         try:
@@ -145,10 +150,7 @@ class Worker:
         if isinstance(error, subgen_client.SubgenTimeout):
             delay = max(delay, AMBIGUOUS_TIMEOUT_RETRY_SECONDS)
             with self.db:
-                self.db.execute('''
-                    INSERT INTO settings(key, value) VALUES ('subtitle_subgen_hold_until', ?)
-                    ON CONFLICT(key) DO UPDATE SET value=excluded.value
-                ''', (str(now + delay),))
+                subtitle_queue.hold_inference(self.db, now + delay)
         status = 'failed' if job.attempts >= MAX_ATTEMPTS else 'pending'
         subtitle_queue.settle(self.db, job, now=now, status=status, retry_at=now + delay, error=reason)
         log.warning('Subtitle job %s after attempt %s for file %s: %s', status, job.attempts, job.file_id, reason)
@@ -166,7 +168,7 @@ class Worker:
                 raise Deferred('waiting for stable media')
             policy = self.config.caption_policy
             if policy is None and subtitle_files.existing_caption(fd, video):
-                return 'existing_external_caption'
+                return None if self.has_owned_output(video, fd, initial) else 'existing_external_caption'
             if (policy is not None and not policy.extract_non_preferred
                     and not policy.missing(subtitle_files.present_languages(fd, video))):
                 return None if self.has_owned_output(video, fd, initial) else 'existing_external_caption'
@@ -231,8 +233,7 @@ class Worker:
                 self.check_admission()
                 if eligible is not None:
                     self.renew(job, subgen_client.DETECT_TIMEOUT)
-                subtitle_queue.inference_started(self.db, job, time.time())
-                language = self.subgen.detect(sample)
+                language = self.request_inference(job, self.subgen.detect, sample)
                 subtitle_queue.record_language(self.db, job, language)
             spoken = language_code(language) if eligible is not None else language
             policy = self.config.caption_policy
@@ -257,9 +258,9 @@ class Worker:
                         break
                     self.renew(job, self.config.asr_timeout)
                 self.check_admission()
-                subtitle_queue.inference_started(self.db, job, time.time())
                 use_english = code is None or (code == 'en' and spoken != 'en')
-                body = self.subgen.english(audio, language) if use_english else self.subgen.transcribe(audio, language)
+                submit = self.subgen.english if use_english else self.subgen.transcribe
+                body = self.request_inference(job, submit, audio, language)
                 try:
                     payload = subgen_client.normalize_srt(body, offset)
                 except subgen_client.SubtitleSkipped as exc:
@@ -269,6 +270,16 @@ class Worker:
             if not created and empty_result is not None:
                 raise empty_result
             return created
+
+    def request_inference(self, job, submit, *args):
+        if not subtitle_queue.inference_started(self.db, job, time.time()):
+            raise Deferred('subtitle claim is no longer active')
+        try:
+            result = submit(*args)
+        except requests.RequestException as exc:
+            raise subgen_client.SubgenTimeout('Subgen request interrupted') from exc
+        subtitle_queue.inference_finished(self.db, job)
+        return result
 
     def caption_blocked(self, video, fd, language):
         return subtitle_files.caption_blocked(fd, video, subtitle_files.caption_path(video, language), language)
@@ -338,7 +349,8 @@ class Worker:
 
 
 def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace):
-    with closing(sqlite3.connect(db_path, timeout=30)) as db, requests.Session() as http:
+    with (subtitle_queue.worker_slot(db_path) as owner,
+          closing(sqlite3.connect(db_path, timeout=30)) as db, requests.Session() as http):
         log.info('Generated subtitle cleanup mode=%s', config.cleanup_mode)
         if config.cleanup_mode == 'off':
             with db:
@@ -348,7 +360,7 @@ def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace):
                                             config.sleeping_gib, config.loaded_gib, config.full_avg60)
         subgen = subgen_client.Subgen(http, config.url, config.asr_timeout)
         worker = Worker(db, media, config, admission, subgen, stop,
-                        stable_seconds=stable_seconds, cleanup_grace=cleanup_grace)
+                        stable_seconds=stable_seconds, cleanup_grace=cleanup_grace, owner=owner)
         while not stop.wait(POLL_SECONDS):
             try:
                 worker.run_once()
