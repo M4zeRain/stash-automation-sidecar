@@ -59,6 +59,17 @@ that may still be running keeps inference held through the previous lease.
 Claims created by older releases keep their original lease. For an orderly
 shutdown, pause all subtitle work and wait for `state=paused` and `staged=0`.
 
+## Inspect subtitle job counts
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance queue
+```
+
+The summary counts listed jobs by status for new imports and backfill.
+`queue_backfill=1` means discovery has enabled backfill in SQLite. Pending
+and running counts show whether any backfill work remains. The command
+reads a SQLite snapshot without contacting Stash or Subgen.
+
 ## Selective subtitle requeue
 
 `requeue` previews listed jobs by default. Select them by `--status`, exact
