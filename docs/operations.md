@@ -131,3 +131,17 @@ disabled. It excludes the roots themselves, skips symlinks and other
 filesystem devices, and exits with an error if it cannot complete. Findings
 are written to standard output only. The audit walks the directory tree once
 on demand.
+
+To review tracked empty directories after a grace period, run:
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --preview-cleanup
+```
+
+The preview uses a one-hour grace period by default. Change it with
+`--grace-seconds`. It reopens each older empty report within the configured
+media roots, checks the sentinel, and prints a `cleanup_candidate` only if the
+directory still exists, is empty, and has no recent filesystem changes.
+The preview reads the existing report and leaves directories and database
+rows intact. A directory can be empty while a downloader still intends to use
+it, so check the downloader before removing it.

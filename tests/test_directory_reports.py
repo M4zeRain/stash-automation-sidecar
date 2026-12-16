@@ -3,7 +3,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from watchdog.events import DirCreatedEvent, DirDeletedEvent, FileCreatedEvent, FileDeletedEvent, FileMovedEvent
 
@@ -102,3 +102,39 @@ class DirectoryReportsTests(unittest.TestCase):
         self.sentinel.unlink()
         with self.assertRaisesRegex(OSError, 'sentinel'):
             list(directory_reports.audit_empty(self.reports.media))
+
+    def test_preview_requires_both_old_report_and_unchanged_empty_directory(self):
+        new = self.root / 'new'
+        occupied = self.root / 'occupied'
+        recently_changed = self.root / 'recent'
+        for folder in (new, occupied, recently_changed):
+            folder.mkdir()
+        (occupied / '.partial').touch()
+        cutoff = self.folder.stat().st_ctime
+        old = cutoff - 10
+        with self.db:
+            self.db.executemany("INSERT INTO directory_reports VALUES (?, 'empty', ?)", (
+                (str(self.folder), old), (str(new), cutoff + 10), (str(occupied), old),
+                (str(recently_changed), old), (str(self.root), old),
+            ))
+        current = directory_reports.os.fstat
+
+        def metadata(fd):
+            info = current(fd)
+            if info.st_ino == recently_changed.stat().st_ino:
+                return Mock(st_dev=info.st_dev, st_mtime=cutoff + 10, st_ctime=cutoff + 10)
+            return info
+
+        with patch.object(directory_reports.os, 'fstat', side_effect=metadata):
+            found = list(directory_reports.preview_cleanup(
+                self.db, self.reports.media, now=cutoff + 6, grace_seconds=5,
+            ))
+        self.assertEqual(found, [(self.folder, old)])
+        self.assertTrue(self.folder.is_dir())
+        self.assertTrue((occupied / '.partial').is_file())
+        self.assertEqual(len(self.findings()), 5)
+
+    def test_preview_refuses_unavailable_media(self):
+        self.sentinel.unlink()
+        with self.assertRaisesRegex(OSError, 'sentinel'):
+            list(directory_reports.preview_cleanup(self.db, self.reports.media, now=100, grace_seconds=10))
