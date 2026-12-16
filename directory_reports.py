@@ -224,6 +224,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--audit-empty', action='store_true', help='find existing empty watched subdirectories')
+    modes.add_argument('--cleanup-history', action='store_true', help='show recent automatic directory removals')
     modes.add_argument('--cleanup-queue', action='store_true', help='show the automatic cleanup queue')
     modes.add_argument('--preview-cleanup', action='store_true', help='recheck older empty directory reports')
     parser.add_argument('--grace-seconds', type=float, help='minimum age for a cleanup candidate (default: 3600)')
@@ -246,6 +247,10 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
         with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
             if args.cleanup_queue:
                 print_cleanup_queue(db)
+                return
+            if args.cleanup_history:
+                for record in directory_cleanup.history(db):
+                    print(json.dumps(record))
                 return
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='directory_reports'").fetchone() is None:
                 print("Directory reporting has not been enabled for this database.")

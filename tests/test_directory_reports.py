@@ -164,6 +164,9 @@ class DirectoryReportsTests(unittest.TestCase):
         self.assertTrue(new.is_dir())
         self.assertTrue((occupied / '.partial').is_file())
         self.assertNotIn(str(self.folder), self.findings())
+        self.assertEqual(list(directory_cleanup.history(self.db)), [
+            dict(path=str(self.folder), removed_at=now + 3601),
+        ])
         with patch.object(automation, 'note_directory') as note:
             self.watcher.dispatch(DirDeletedEvent(str(self.folder)))
             note.assert_not_called()
@@ -194,6 +197,7 @@ class DirectoryReportsTests(unittest.TestCase):
             self.clean_due(now=time.time() + 7200)
         self.assertTrue((self.folder / 'late-download').exists())
         self.assertIn(str(self.folder), self.findings())
+        self.assertEqual(list(directory_cleanup.history(self.db)), [])
 
     def test_cleanup_queue_reports_when_candidates_can_be_checked(self):
         observations = (
@@ -213,3 +217,14 @@ class DirectoryReportsTests(unittest.TestCase):
             ('retry', 'waiting_for_retry', 120),
         ])
         self.assertEqual(len(self.findings()), len(observations))
+
+    def test_cleanup_history_is_bounded_and_survives_reopen(self):
+        with patch.object(directory_cleanup, 'HISTORY_LIMIT', 2), self.db:
+            for number in range(3):
+                directory_cleanup.record_removal(self.db, str(self.root / str(number)), 100 + number)
+        with closing(sqlite3.connect(self.db_path.as_uri() + '?mode=ro', uri=True)) as reader:
+            records = list(directory_cleanup.history(reader))
+        self.assertEqual(records, [
+            dict(path=str(self.root / '2'), removed_at=102),
+            dict(path=str(self.root / '1'), removed_at=101),
+        ])

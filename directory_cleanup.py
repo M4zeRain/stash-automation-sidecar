@@ -10,6 +10,7 @@ from subtitle_files import MediaUnavailable
 
 log = logging.getLogger(__name__)
 DEFAULT_GRACE = 3600
+HISTORY_LIMIT = 500
 
 
 def grace_seconds(value):
@@ -45,6 +46,28 @@ def initialize(db):
         path TEXT PRIMARY KEY, device TEXT NOT NULL, inode TEXT NOT NULL,
         modified_ns TEXT NOT NULL, changed_ns TEXT NOT NULL, retry_at REAL NOT NULL DEFAULT 0
     )""")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS directory_cleanup_history (
+        id INTEGER PRIMARY KEY, path TEXT NOT NULL, removed_at REAL NOT NULL
+    )""")
+
+
+def record_removal(db, path, now):
+    db.execute("INSERT INTO directory_cleanup_history(path,removed_at) VALUES(?,?)", (path, now))
+    db.execute("""
+        DELETE FROM directory_cleanup_history WHERE id <= (
+            SELECT id FROM directory_cleanup_history ORDER BY id DESC LIMIT 1 OFFSET ?
+        )
+    """, (HISTORY_LIMIT,))
+
+
+def history(db):
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='directory_cleanup_history'"
+    ).fetchone() is None:
+        return
+    for path, removed_at in db.execute("SELECT path,removed_at FROM directory_cleanup_history ORDER BY id DESC"):
+        yield dict(path=path, removed_at=removed_at)
 
 
 def identity(info):
@@ -116,8 +139,10 @@ def clean_due(db, media, remove, *, now, grace):
                 db.execute("UPDATE directory_cleanup_candidates SET retry_at=? WHERE path=?", (now + 3600, name))
             log.warning('Empty directory cleanup deferred for %s: %s', name, exc)
             continue
+        if removed:
+            log.info('Removed empty directory after media removal: %s', name)
         with db:
             db.execute("DELETE FROM directory_cleanup_candidates WHERE path=?", (name,))
             if removed:
                 db.execute("DELETE FROM directory_reports WHERE path=?", (name,))
-                log.info('Removed empty directory after media removal: %s', name)
+                record_removal(db, name, now)
