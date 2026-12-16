@@ -34,15 +34,20 @@ class DirectoryReports:
         self.cleaned = {}
         self.lock = threading.Lock()
 
-    def note(self, path, *, media_removed=False):
+    def note(self, path, *, media_removed=False, caption_removal=None):
         if not path:
             return
         path = Path(path)
         if path in self.media.roots or not any(root in path.parents for root in self.media.roots):
             return
         with self.lock:
-            _, removed = self.pending.get(path, (0, False))
-            self.pending[path] = (time.monotonic(), removed or media_removed)
+            _, removed, prior_caption_removal = self.pending.get(path, (0, False, None))
+            self.pending[path] = (
+                time.monotonic(), removed or media_removed, caption_removal or prior_caption_removal,
+            )
+
+    def note_owned_caption_removal(self, path, info):
+        self.note(path, caption_removal=directory_cleanup.identity(info))
 
     def remove_empty(self, path, expected, cutoff):
         # Register successful removals before the watcher can handle their events.
@@ -63,16 +68,16 @@ class DirectoryReports:
             return
         cutoff = time.monotonic() - self.settle_seconds
         with self.lock:
-            ready = [path for path, (seen, _) in self.pending.items() if seen <= cutoff][:64]
-            paths = [(path, self.pending.pop(path)[1]) for path in ready]
-        for path, removed in paths:
+            ready = [path for path, (seen, _, _) in self.pending.items() if seen <= cutoff][:64]
+            paths = [(path, self.pending.pop(path)) for path in ready]
+        for path, (_, removed, caption_removal) in paths:
             try:
-                self.inspect(db, path, removed)
+                self.inspect(db, path, removed, caption_removal)
             except (OSError, sqlite3.Error):
                 log.debug("Will retry directory report for %s", path, exc_info=True)
-                self.note(path, media_removed=removed)
+                self.note(path, media_removed=removed, caption_removal=caption_removal)
 
-    def inspect(self, db, path, media_removed):
+    def inspect(self, db, path, media_removed, caption_removal):
         previous = db.execute("SELECT finding FROM directory_reports WHERE path=?", (str(path),)).fetchone()
         allow_leftovers = media_removed or previous == ('leftovers',)
         try:
@@ -95,8 +100,9 @@ class DirectoryReports:
                     (str(path), prefix, prefix),
                 )
             return
+        owned_caption_removed = caption_removal == directory_cleanup.identity(info)
         with db:
-            directory_cleanup.observe(db, str(path), finding, info, media_removed)
+            directory_cleanup.observe(db, str(path), finding, info, media_removed or owned_caption_removed)
             if finding is None:
                 db.execute("DELETE FROM directory_reports WHERE path=?", (str(path),))
             else:

@@ -254,7 +254,8 @@ def mark_cleanup_due(db, path, *, directory=False):
             db.execute('UPDATE subtitle_outputs SET checked_at=0 WHERE video_path=?', (path,))
 
 
-def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_directory=False):
+def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_directory=False,
+            on_caption_removed=None):
     """Remove an owned, unedited SRT after its video has been missing through the grace period."""
     video = Path(output.video_path)
     caption = Path(output.caption_path)
@@ -276,6 +277,8 @@ def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_direct
                     os.unlink(caption.name, dir_fd=fd)
                     remove_record = True
                     log.info('Removed generated subtitle: %s', caption)
+                    if on_caption_removed is not None:
+                        on_caption_removed(video.parent, os.fstat(fd))
                     if remove_empty_directory and video.parent not in media.roots:
                         try:
                             with media.directory(video.parent.parent) as grandparent:

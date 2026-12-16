@@ -186,3 +186,9 @@ newest first. Each JSON line contains the directory and removal time in Unix
 seconds. The history starts when this version is deployed and covers the
 automatic empty-directory cleaner. Generated subtitle cleanup continues
 to log its own actions.
+
+With subtitle cleanup set to `srt`, the automatic directory cleaner can also
+take over after the subtitle worker removes its last owned caption for
+missing media. It confirms the folder is empty and unchanged, then waits the
+normal directory grace period. With subtitle cleanup set to
+`srt-and-directory`, the subtitle worker handles its own empty folder removal.
