@@ -174,3 +174,15 @@ sentinel and roots are available, and the configured grace period. Subsequent
 lines show directories waiting for the grace period, waiting for a retry, or
 ready for a filesystem check. Timestamps are Unix seconds. A directory can
 leave the queue if it changes before the worker checks it.
+
+Read the most recent automatic empty-directory removals with:
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --cleanup-history
+```
+
+The sidecar stores up to 500 successful removals in SQLite and prints them
+newest first. Each JSON line contains the directory and removal time in Unix
+seconds. The history starts when this version is deployed and covers the
+automatic empty-directory cleaner. Generated subtitle cleanup continues
+to log its own actions.
