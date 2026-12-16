@@ -314,7 +314,7 @@ class Handler(FileSystemEventHandler):
         self.report_parent(event.src_path)
         if event.is_directory:
             if self.reports is not None:
-                self.reports.note(event.src_path)
+                self.reports.note(event.src_path, reset=True)
             note_directory(event.src_path, 'changed')
         else:
             note(event.src_path, 'changed')
@@ -324,10 +324,10 @@ class Handler(FileSystemEventHandler):
             note(event.src_path, 'changed')
 
     def on_deleted(self, event):
-        self.report_parent(event.src_path, removed=not event.is_directory)
+        self.report_parent(event.src_path, removed=not event.is_directory and not event.is_synthetic)
         if event.is_directory:
             if self.reports is not None:
-                self.reports.note(event.src_path)
+                self.reports.note(event.src_path, reset=True)
                 if self.reports.own_removal(event.src_path):
                     return
             note_directory(event.src_path, 'deleted')
@@ -336,12 +336,12 @@ class Handler(FileSystemEventHandler):
 
     def on_moved(self, event):
         src, dest = event.src_path, event.dest_path
-        self.report_parent(src, removed=not event.is_directory)
+        self.report_parent(src, removed=not event.is_directory and not event.is_synthetic)
         self.report_parent(dest)
         if event.is_directory:
             if self.reports is not None:
-                self.reports.note(src)
-                self.reports.note(dest)
+                self.reports.note(src, reset=True)
+                self.reports.note(dest, reset=True)
             # inotify may only report the directory rename, not its contained files.
             if monitored(dest):
                 note_directory(dest, 'changed')

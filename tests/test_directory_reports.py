@@ -228,3 +228,38 @@ class DirectoryReportsTests(unittest.TestCase):
             dict(path=str(self.root / '2'), removed_at=102),
             dict(path=str(self.root / '1'), removed_at=101),
         ])
+
+    def test_cleanup_rejects_replacement_before_the_removal_event_settles(self):
+        for notify_replacement in (False, True):
+            with self.subTest(notify_replacement=notify_replacement):
+                folder = self.root / str(notify_replacement)
+                folder.mkdir()
+                departed = folder / 'old.mp4'
+                departed.touch()
+                departed.unlink()
+                if not notify_replacement:
+                    self.watcher.dispatch(FileDeletedEvent(str(departed)))
+                folder.rename(self.root / f'original-{notify_replacement}')
+                folder.mkdir()
+                if notify_replacement:
+                    # Inotify can have queued the file event before the folder was replaced.
+                    self.watcher.dispatch(FileDeletedEvent(str(departed)))
+                    self.watcher.dispatch(DirCreatedEvent(str(folder)))
+                self.settle()
+                self.clean_due(now=time.time() + 7200)
+                self.assertTrue(folder.is_dir())
+                self.assertEqual(self.findings()[str(folder)], 'empty')
+                self.assertEqual(list(directory_cleanup.history(self.db)), [])
+
+    def test_synthetic_move_cannot_schedule_removal_of_a_new_folder(self):
+        target = self.root / 'moved'
+        target.mkdir()
+        (target / 'old.mp4').touch()
+        self.watcher.dispatch(DirCreatedEvent(str(self.folder)))
+        self.watcher.dispatch(FileMovedEvent(
+            str(self.folder / 'old.mp4'), str(target / 'old.mp4'), is_synthetic=True,
+        ))
+        self.settle()
+        self.clean_due(now=time.time() + 7200)
+        self.assertTrue(self.folder.is_dir())
+        self.assertEqual(self.findings(), {str(self.folder): 'empty'})
