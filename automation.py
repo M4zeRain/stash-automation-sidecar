@@ -19,6 +19,7 @@ import requests
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+import directory_cleanup
 import directory_reports
 import healthcheck
 import subtitle_queue
@@ -81,6 +82,7 @@ if GENERATED_CLEAN_MODE not in ('off', 'dry-run', 'apply'):
     raise ValueError('AUTOMATION_GENERATED_CLEAN_MODE must be off, dry-run or apply')
 MAINTENANCE = os.getenv('AUTOMATION_MAINTENANCE', '0') == '1'
 WEEKLY_GENERATE = os.getenv('AUTOMATION_WEEKLY_GENERATE', '0') == '1'
+EMPTY_DIRECTORY_CLEANUP = os.getenv('AUTOMATION_EMPTY_DIRECTORY_CLEANUP', '0') == '1'
 DIRECTORY_REPORTS_ENABLED = os.getenv('AUTOMATION_DIRECTORY_REPORTS', '0') == '1'
 SUBTITLES_ENABLED = os.getenv('AUTOMATION_SUBTITLES', '0') == '1'
 SUBTITLE_BACKFILL = os.getenv('AUTOMATION_SUBTITLE_BACKFILL', '0') == '1'
@@ -326,6 +328,8 @@ class Handler(FileSystemEventHandler):
         if event.is_directory:
             if self.reports is not None:
                 self.reports.note(event.src_path)
+                if self.reports.own_removal(event.src_path):
+                    return
             note_directory(event.src_path, 'deleted')
         else:
             note(event.src_path, 'deleted')
@@ -715,7 +719,15 @@ def main():
     legacy_cleanup_tasks(db)
     reconcile(db)
     reports = None
-    if DIRECTORY_REPORTS_ENABLED:
+    empty_directory_grace = None
+    if EMPTY_DIRECTORY_CLEANUP and APPLY:
+        try:
+            empty_directory_grace = directory_cleanup.grace_seconds(os.getenv(
+                'AUTOMATION_EMPTY_DIRECTORY_GRACE_SECONDS', str(directory_cleanup.DEFAULT_GRACE),
+            ))
+        except ValueError:
+            log.exception('Invalid empty-directory cleanup configuration; cleanup disabled')
+    if DIRECTORY_REPORTS_ENABLED or empty_directory_grace is not None:
         directory_reports.initialize(db)
         reports = directory_reports.DirectoryReports(
             subtitle_files.Media(ROOTS, MEDIA_SENTINEL), EXTENSIONS, STABLE,
@@ -755,6 +767,13 @@ def main():
             if reports is not None:
                 reports.settle(db)
             if time.monotonic() - last >= RECONCILE:
+                if empty_directory_grace is not None:
+                    try:
+                        directory_cleanup.clean_due(
+                            db, reports.media, reports.remove_empty, now=time.time(), grace=empty_directory_grace,
+                        )
+                    except (OSError, sqlite3.Error):
+                        log.exception('Empty-directory cleanup failed; other Stash jobs can still proceed')
                 try:
                     reconcile(db)
                     schedule_rescan(db)

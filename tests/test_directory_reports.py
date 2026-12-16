@@ -1,6 +1,7 @@
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -8,6 +9,7 @@ from unittest.mock import Mock, patch
 from watchdog.events import DirCreatedEvent, DirDeletedEvent, FileCreatedEvent, FileDeletedEvent, FileMovedEvent
 
 import automation
+import directory_cleanup
 import directory_reports
 from subtitle_files import Media
 
@@ -138,3 +140,57 @@ class DirectoryReportsTests(unittest.TestCase):
         self.sentinel.unlink()
         with self.assertRaisesRegex(OSError, 'sentinel'):
             list(directory_reports.preview_cleanup(self.db, self.reports.media, now=100, grace_seconds=10))
+
+    def clean_due(self, *, now):
+        directory_cleanup.clean_due(
+            self.db, self.reports.media, self.reports.remove_empty, now=now, grace=3600,
+        )
+
+    def test_cleanup_removes_only_empty_directories_observed_after_media_removal(self):
+        new = self.root / 'new'
+        new.mkdir()
+        occupied = self.root / 'occupied'
+        occupied.mkdir()
+        (occupied / '.partial').touch()
+        self.watcher.dispatch(DirCreatedEvent(str(new)))
+        self.watcher.dispatch(FileDeletedEvent(str(self.folder / 'finished.mp4')))
+        self.watcher.dispatch(FileDeletedEvent(str(occupied / 'finished.mp4')))
+        self.settle()
+        now = time.time()
+        self.clean_due(now=now + 10)
+        self.assertTrue(self.folder.exists())
+        self.clean_due(now=now + 3601)
+        self.assertFalse(self.folder.exists())
+        self.assertTrue(new.is_dir())
+        self.assertTrue((occupied / '.partial').is_file())
+        self.assertNotIn(str(self.folder), self.findings())
+        with patch.object(automation, 'note_directory') as note:
+            self.watcher.dispatch(DirDeletedEvent(str(self.folder)))
+            note.assert_not_called()
+
+    def test_cleanup_keeps_replaced_directory_and_holds_when_volume_is_unavailable(self):
+        self.watcher.dispatch(FileDeletedEvent(str(self.folder / 'old.mp4')))
+        self.settle()
+        self.sentinel.unlink()
+        self.clean_due(now=time.time() + 7200)
+        self.assertTrue(self.folder.exists())
+        self.sentinel.touch()
+        self.folder.rename(self.root / 'original')
+        self.folder.mkdir()
+        self.clean_due(now=time.time() + 7200)
+        self.assertTrue(self.folder.exists())
+        self.assertTrue((self.root / 'original').is_dir())
+
+    def test_cleanup_uses_atomic_empty_removal_when_contents_appear(self):
+        self.watcher.dispatch(FileDeletedEvent(str(self.folder / 'old.mp4')))
+        self.settle()
+        rmdir = directory_cleanup.os.rmdir
+
+        def late_file(name, *, dir_fd):
+            (self.folder / 'late-download').touch()
+            return rmdir(name, dir_fd=dir_fd)
+
+        with patch.object(directory_cleanup.os, 'rmdir', side_effect=late_file):
+            self.clean_due(now=time.time() + 7200)
+        self.assertTrue((self.folder / 'late-download').exists())
+        self.assertIn(str(self.folder), self.findings())
