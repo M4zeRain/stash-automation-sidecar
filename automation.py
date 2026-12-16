@@ -19,6 +19,7 @@ import requests
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+import directory_reports
 import healthcheck
 import subtitle_queue
 import subtitle_files
@@ -80,6 +81,7 @@ if GENERATED_CLEAN_MODE not in ('off', 'dry-run', 'apply'):
     raise ValueError('AUTOMATION_GENERATED_CLEAN_MODE must be off, dry-run or apply')
 MAINTENANCE = os.getenv('AUTOMATION_MAINTENANCE', '0') == '1'
 WEEKLY_GENERATE = os.getenv('AUTOMATION_WEEKLY_GENERATE', '0') == '1'
+DIRECTORY_REPORTS_ENABLED = os.getenv('AUTOMATION_DIRECTORY_REPORTS', '0') == '1'
 SUBTITLES_ENABLED = os.getenv('AUTOMATION_SUBTITLES', '0') == '1'
 SUBTITLE_BACKFILL = os.getenv('AUTOMATION_SUBTITLE_BACKFILL', '0') == '1'
 ROOTS = parse_media_roots(os.getenv('AUTOMATION_MEDIA_ROOTS', '/media/library'))
@@ -299,8 +301,18 @@ def note_directory(path, action):
 
 
 class Handler(FileSystemEventHandler):
+    def __init__(self, reports=None):
+        self.reports = reports
+
+    def report_parent(self, path, *, removed=False):
+        if self.reports is not None and path:
+            self.reports.note(Path(path).parent, media_removed=removed and media_file(path))
+
     def on_created(self, event):
+        self.report_parent(event.src_path)
         if event.is_directory:
+            if self.reports is not None:
+                self.reports.note(event.src_path)
             note_directory(event.src_path, 'changed')
         else:
             note(event.src_path, 'changed')
@@ -310,14 +322,22 @@ class Handler(FileSystemEventHandler):
             note(event.src_path, 'changed')
 
     def on_deleted(self, event):
+        self.report_parent(event.src_path, removed=not event.is_directory)
         if event.is_directory:
+            if self.reports is not None:
+                self.reports.note(event.src_path)
             note_directory(event.src_path, 'deleted')
         else:
             note(event.src_path, 'deleted')
 
     def on_moved(self, event):
         src, dest = event.src_path, event.dest_path
+        self.report_parent(src, removed=not event.is_directory)
+        self.report_parent(dest)
         if event.is_directory:
+            if self.reports is not None:
+                self.reports.note(src)
+                self.reports.note(dest)
             # inotify may only report the directory rename, not its contained files.
             if monitored(dest):
                 note_directory(dest, 'changed')
@@ -694,11 +714,17 @@ def main():
         log.info('Subtitle discovery enabled (backfill=%s)', 'ON' if SUBTITLE_BACKFILL else 'OFF')
     legacy_cleanup_tasks(db)
     reconcile(db)
+    reports = None
+    if DIRECTORY_REPORTS_ENABLED:
+        directory_reports.initialize(db)
+        reports = directory_reports.DirectoryReports(
+            subtitle_files.Media(ROOTS, MEDIA_SENTINEL), EXTENSIONS, STABLE,
+        )
     observer = Observer()
     for root in ROOTS:
         if not root.is_dir():
             raise RuntimeError(f'Missing watch directory: {root}')
-        observer.schedule(Handler(), str(root), recursive=True)
+        observer.schedule(Handler(reports), str(root), recursive=True)
         log.info('Watching %s', root)
     observer.start()
     worker = None
@@ -726,6 +752,8 @@ def main():
                 heartbeat.record()
             stable_events(db)
             stable_directories(db)
+            if reports is not None:
+                reports.settle(db)
             if time.monotonic() - last >= RECONCILE:
                 try:
                     reconcile(db)

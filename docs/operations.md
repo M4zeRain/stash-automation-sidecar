@@ -96,3 +96,26 @@ docker compose exec -T stash-automation python -m subtitle_maintenance audit-emb
 - Inspect the Stash task and logs before requeuing an `unknown` job. Stash
   database backups run synchronously. An `attempted` scene records that
   Identify finished and may still need a match.
+
+## Report empty directories and leftovers
+
+Set `AUTOMATION_DIRECTORY_REPORTS=1` on the sidecar to record observations
+from the existing watcher. This also works in dry-run mode. Wait for the
+directory to settle, then read the report.
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports
+```
+
+Each JSON line records a directory, its finding and when it was observed
+as Unix seconds. An `empty` finding means the directory had no entries.
+A `leftovers` finding means a watched media file was removed or moved
+and the directory now contains only other regular files. The watcher
+updates reports after further events. It excludes watched roots and skips
+directories with nested directories or special entries when reporting
+leftovers.
+
+The report covers events seen while tracking is enabled. It keeps past
+observations in SQLite across restarts. Confirm the directory's current
+contents before acting on a report. Directory reporting makes no changes
+to media, subtitles or Stash.
