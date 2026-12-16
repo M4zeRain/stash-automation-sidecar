@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -12,6 +13,7 @@ import threading
 import time
 
 log = logging.getLogger(__name__)
+DEFAULT_CLEANUP_GRACE = 3600
 
 
 def initialize(db):
@@ -134,33 +136,86 @@ def audit_empty(media):
             media.check_directory(root, root_fd)
 
 
+def preview_cleanup(db, media, *, now, grace_seconds):
+    """Revalidate older watcher findings before reporting cleanup candidates."""
+    from subtitle_files import MediaUnavailable
+
+    if not media.available():
+        raise OSError("Media sentinel or expected watch root is missing")
+
+    cutoff = now - grace_seconds
+    for name, observed_at in db.execute(
+        """SELECT path, observed_at FROM directory_reports
+        WHERE finding='empty' AND observed_at <= ? ORDER BY path""",
+        (cutoff,),
+    ):
+        path = Path(name)
+        if path in media.roots or path == media.sentinel.parent or '..' in path.parts:
+            continue
+        roots = [root for root in media.roots if root in path.parents]
+        if not roots:
+            continue
+        root = max(roots, key=lambda root: len(root.parts))
+        try:
+            with media.directory(path) as fd:
+                info = os.fstat(fd)
+                if info.st_dev != root.stat().st_dev or max(info.st_mtime, info.st_ctime) > cutoff:
+                    continue
+                with os.scandir(fd) as entries:
+                    if next(entries, None) is not None:
+                        continue
+                media.check_directory(path, fd)
+        except (FileNotFoundError, NotADirectoryError, MediaUnavailable):
+            if not media.available():
+                raise
+            continue
+        yield path, observed_at
+
+
+def configured_media():
+    from automation import MEDIA_SENTINEL, ROOTS
+    from subtitle_files import Media
+
+    return Media(ROOTS, MEDIA_SENTINEL)
+
+
 def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--audit-empty', action='store_true', help='find existing empty watched subdirectories')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--audit-empty', action='store_true', help='find existing empty watched subdirectories')
+    modes.add_argument('--preview-cleanup', action='store_true', help='recheck older empty directory reports')
+    parser.add_argument('--grace-seconds', type=float, help='minimum age for a cleanup candidate (default: 3600)')
     args = parser.parse_args(argv)
+    grace_seconds = DEFAULT_CLEANUP_GRACE if args.grace_seconds is None else args.grace_seconds
+    if args.grace_seconds is not None:
+        if not args.preview_cleanup:
+            parser.error('--grace-seconds requires --preview-cleanup')
+        if not math.isfinite(grace_seconds) or grace_seconds <= 0:
+            parser.error('--grace-seconds must be a positive finite number')
     if args.audit_empty:
-        # Use the same roots and sentinel as the watcher.
-        from automation import MEDIA_SENTINEL, ROOTS
-        from subtitle_files import Media
-
         try:
-            for path in audit_empty(Media(ROOTS, MEDIA_SENTINEL)):
+            for path in audit_empty(configured_media()):
                 print(json.dumps(dict(path=str(path), finding='empty', observed_at=time.time())))
         except OSError as exc:
             raise SystemExit(f'Empty-directory audit incomplete. {exc}') from exc
         return
-
 
     try:
         with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='directory_reports'").fetchone() is None:
                 print("Directory reporting has not been enabled for this database.")
                 return
+            if args.preview_cleanup:
+                for path, observed_at in preview_cleanup(
+                    db, configured_media(), now=time.time(), grace_seconds=grace_seconds,
+                ):
+                    print(json.dumps(dict(path=str(path), finding='cleanup_candidate', observed_at=observed_at)))
+                return
             for path, finding, observed_at in db.execute(
                 "SELECT path, finding, observed_at FROM directory_reports ORDER BY path"
             ):
                 print(json.dumps(dict(path=path, finding=finding, observed_at=observed_at)))
-    except sqlite3.Error as exc:
+    except (OSError, sqlite3.Error) as exc:
         raise SystemExit(f'Could not read directory reports. {exc}') from exc
 
 
