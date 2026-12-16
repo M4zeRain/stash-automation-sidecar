@@ -1,11 +1,13 @@
 """Report directories affected by media events without changing their contents."""
 
+import argparse
 from contextlib import closing
 import json
 import logging
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
 
@@ -93,7 +95,62 @@ class DirectoryReports:
         return 'leftovers' if found else 'empty'
 
 
-def main(db_path=Path('/config/state.db')):
+def audit_empty(media):
+    """Find currently empty subdirectories without touching the event report."""
+    if not media.available():
+        raise OSError("Media sentinel or expected watch root is missing")
+
+    def walk_error(error):
+        # A download directory may be moved or removed during the walk.
+        if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            raise error
+
+    for root in media.roots:
+        with media.directory(root) as root_fd:
+            device = os.fstat(root_fd).st_dev
+            for relative, children, files, fd in os.fwalk(
+                '.', topdown=True, onerror=walk_error, follow_symlinks=False, dir_fd=root_fd,
+            ):
+                media.check_directory(root, root_fd)
+                if os.fstat(fd).st_dev != device:
+                    children.clear()
+                    continue
+                path = root / relative
+                if path != root and not children and not files and path != media.sentinel.parent:
+                    yield path
+
+                same_volume = []
+                for child in children:
+                    if path / child in media.roots:
+                        continue
+                    try:
+                        info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                    except OSError as error:
+                        walk_error(error)
+                        continue
+                    if stat.S_ISDIR(info.st_mode) and info.st_dev == device:
+                        same_volume.append(child)
+                children[:] = sorted(same_volume)
+            media.check_directory(root, root_fd)
+
+
+def main(argv=None, *, db_path=Path('/config/state.db')):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--audit-empty', action='store_true', help='find existing empty watched subdirectories')
+    args = parser.parse_args(argv)
+    if args.audit_empty:
+        # Use the same roots and sentinel as the watcher.
+        from automation import MEDIA_SENTINEL, ROOTS
+        from subtitle_files import Media
+
+        try:
+            for path in audit_empty(Media(ROOTS, MEDIA_SENTINEL)):
+                print(json.dumps(dict(path=str(path), finding='empty', observed_at=time.time())))
+        except OSError as exc:
+            raise SystemExit(f'Empty-directory audit incomplete. {exc}') from exc
+        return
+
+
     try:
         with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='directory_reports'").fetchone() is None:
