@@ -12,7 +12,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY automation.py directory_reports.py healthcheck.py subgen_client.py subtitle_files.py subtitle_maintenance.py subtitle_queue.py subtitle_requeue.py subtitle_tracks.py subtitle_worker.py .
+COPY automation.py directory_cleanup.py directory_reports.py healthcheck.py subgen_client.py subtitle_files.py subtitle_maintenance.py subtitle_queue.py subtitle_requeue.py subtitle_tracks.py subtitle_worker.py .
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=2m --retries=3 \
     CMD ["python", "/app/healthcheck.py"]

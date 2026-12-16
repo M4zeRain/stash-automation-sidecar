@@ -145,3 +145,20 @@ directory still exists, is empty, and has no recent filesystem changes.
 The preview reads the existing report and leaves directories and database
 rows intact. A directory can be empty while a downloader still intends to use
 it, so check the downloader before removing it.
+
+## Automatic empty-directory cleanup
+
+Set `AUTOMATION_EMPTY_DIRECTORY_CLEANUP=1` with `AUTOMATION_APPLY=1` to
+enable cleanup of tracked empty directories. Set
+`AUTOMATION_EMPTY_DIRECTORY_GRACE_SECONDS` to change the one-hour default.
+Cleanup runs independently of subtitle cleanup and uses observations from the
+shared watcher. Existing audit results and earlier reports without recorded
+media removal are excluded.
+
+After media removal, the watcher records the directory's identity and last
+change. Cleanup requires a healthy media sentinel, an unchanged directory
+beyond the grace period, and a successful nonrecursive empty-directory
+removal. It protects watched roots and leaves any directory with contents in
+place. A downloader may still intend to use an empty directory, so enable
+this only where the downloader can tolerate a removed directory after its
+media has been moved out or deleted.

@@ -12,8 +12,9 @@ import stat
 import threading
 import time
 
+import directory_cleanup
+
 log = logging.getLogger(__name__)
-DEFAULT_CLEANUP_GRACE = 3600
 
 
 def initialize(db):
@@ -21,6 +22,7 @@ def initialize(db):
         db.execute("""CREATE TABLE IF NOT EXISTS directory_reports (
             path TEXT PRIMARY KEY, finding TEXT NOT NULL, observed_at REAL NOT NULL
         )""")
+        directory_cleanup.initialize(db)
 
 
 class DirectoryReports:
@@ -29,6 +31,7 @@ class DirectoryReports:
         self.extensions = extensions
         self.settle_seconds = settle_seconds
         self.pending = {}
+        self.cleaned = {}
         self.lock = threading.Lock()
 
     def note(self, path, *, media_removed=False):
@@ -40,6 +43,20 @@ class DirectoryReports:
         with self.lock:
             _, removed = self.pending.get(path, (0, False))
             self.pending[path] = (time.monotonic(), removed or media_removed)
+
+    def remove_empty(self, path, expected, cutoff):
+        # Register successful removals before the watcher can handle their events.
+        with self.lock:
+            now = time.monotonic()
+            self.cleaned = {path: until for path, until in self.cleaned.items() if until > now}
+            removed = directory_cleanup.remove_empty(self.media, path, expected, cutoff)
+            if removed:
+                self.cleaned[path] = now + self.settle_seconds
+            return removed
+
+    def own_removal(self, path):
+        with self.lock:
+            return self.cleaned.pop(Path(path), 0) > time.monotonic()
 
     def settle(self, db):
         if not self.pending or not self.media.available():
@@ -61,6 +78,7 @@ class DirectoryReports:
         try:
             with self.media.directory(path) as fd:
                 finding = self.classify(fd, allow_leftovers, self.media.sentinel.parent == path)
+                info = os.fstat(fd)
                 self.media.check_directory(path, fd)
         except (FileNotFoundError, NotADirectoryError):
             if not self.media.available():
@@ -72,8 +90,13 @@ class DirectoryReports:
                     "DELETE FROM directory_reports WHERE path=? OR substr(path,1,length(?))=?",
                     (str(path), prefix, prefix),
                 )
+                db.execute(
+                    "DELETE FROM directory_cleanup_candidates WHERE path=? OR substr(path,1,length(?))=?",
+                    (str(path), prefix, prefix),
+                )
             return
         with db:
+            directory_cleanup.observe(db, str(path), finding, info, media_removed)
             if finding is None:
                 db.execute("DELETE FROM directory_reports WHERE path=?", (str(path),))
             else:
@@ -186,7 +209,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     modes.add_argument('--preview-cleanup', action='store_true', help='recheck older empty directory reports')
     parser.add_argument('--grace-seconds', type=float, help='minimum age for a cleanup candidate (default: 3600)')
     args = parser.parse_args(argv)
-    grace_seconds = DEFAULT_CLEANUP_GRACE if args.grace_seconds is None else args.grace_seconds
+    grace_seconds = directory_cleanup.DEFAULT_GRACE if args.grace_seconds is None else args.grace_seconds
     if args.grace_seconds is not None:
         if not args.preview_cleanup:
             parser.error('--grace-seconds requires --preview-cleanup')

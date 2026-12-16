@@ -3,6 +3,7 @@
 !Dockerfile
 !requirements.txt
 !automation.py
+!directory_cleanup.py
 !directory_reports.py
 !healthcheck.py
 !subgen_client.py
