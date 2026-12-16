@@ -194,3 +194,22 @@ class DirectoryReportsTests(unittest.TestCase):
             self.clean_due(now=time.time() + 7200)
         self.assertTrue((self.folder / 'late-download').exists())
         self.assertIn(str(self.folder), self.findings())
+
+    def test_cleanup_queue_reports_when_candidates_can_be_checked(self):
+        observations = (
+            ('ready', 'empty', 60, 0), ('grace', 'empty', 95, 0),
+            ('retry', 'empty', 60, 120), ('leftover', 'leftovers', 60, 0),
+        )
+        with self.db:
+            for name, finding, observed_at, retry_at in observations:
+                path = str(self.root / name)
+                self.db.execute('INSERT INTO directory_reports VALUES (?,?,?)', (path, finding, observed_at))
+                self.db.execute('INSERT INTO directory_cleanup_candidates VALUES (?,?,?,?,?,?)',
+                                (path, '1', '2', '3', '4', retry_at))
+        with closing(sqlite3.connect(self.db_path.as_uri() + '?mode=ro', uri=True)) as reader:
+            records = list(directory_cleanup.queue_status(reader, now=100, grace=10))
+        self.assertEqual([(Path(row['path']).name, row['state'], row['next_check_at']) for row in records], [
+            ('ready', 'ready_for_check', 70), ('grace', 'waiting_for_grace', 105),
+            ('retry', 'waiting_for_retry', 120),
+        ])
+        self.assertEqual(len(self.findings()), len(observations))

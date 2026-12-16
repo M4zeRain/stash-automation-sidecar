@@ -202,10 +202,29 @@ def configured_media():
     return Media(ROOTS, MEDIA_SENTINEL)
 
 
+def print_cleanup_queue(db):
+    from automation import APPLY, EMPTY_DIRECTORY_CLEANUP
+
+    grace = directory_cleanup.configured_grace()
+    initialized = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='directory_cleanup_candidates'"
+    ).fetchone() is not None
+    print(json.dumps(dict(
+        cleanup_enabled=APPLY and EMPTY_DIRECTORY_CLEANUP,
+        media_available=configured_media().available(),
+        grace_seconds=grace,
+        queue_initialized=initialized,
+    )))
+    if initialized:
+        for record in directory_cleanup.queue_status(db, now=time.time(), grace=grace):
+            print(json.dumps(record))
+
+
 def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--audit-empty', action='store_true', help='find existing empty watched subdirectories')
+    modes.add_argument('--cleanup-queue', action='store_true', help='show the automatic cleanup queue')
     modes.add_argument('--preview-cleanup', action='store_true', help='recheck older empty directory reports')
     parser.add_argument('--grace-seconds', type=float, help='minimum age for a cleanup candidate (default: 3600)')
     args = parser.parse_args(argv)
@@ -225,6 +244,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
 
     try:
         with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+            if args.cleanup_queue:
+                print_cleanup_queue(db)
+                return
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='directory_reports'").fetchone() is None:
                 print("Directory reporting has not been enabled for this database.")
                 return
@@ -238,7 +260,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                 "SELECT path, finding, observed_at FROM directory_reports ORDER BY path"
             ):
                 print(json.dumps(dict(path=path, finding=finding, observed_at=observed_at)))
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
         raise SystemExit(f'Could not read directory reports. {exc}') from exc
 
 

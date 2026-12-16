@@ -162,3 +162,15 @@ removal. It protects watched roots and leaves any directory with contents in
 place. A downloader may still intend to use an empty directory, so enable
 this only where the downloader can tolerate a removed directory after its
 media has been moved out or deleted.
+
+Inspect the automatic cleanup queue with:
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --cleanup-queue
+```
+
+The first JSON line shows whether cleanup is enabled, whether the media
+sentinel and roots are available, and the configured grace period. Subsequent
+lines show directories waiting for the grace period, waiting for a retry, or
+ready for a filesystem check. Timestamps are Unix seconds. A directory can
+leave the queue if it changes before the worker checks it.

@@ -722,9 +722,7 @@ def main():
     empty_directory_grace = None
     if EMPTY_DIRECTORY_CLEANUP and APPLY:
         try:
-            empty_directory_grace = directory_cleanup.grace_seconds(os.getenv(
-                'AUTOMATION_EMPTY_DIRECTORY_GRACE_SECONDS', str(directory_cleanup.DEFAULT_GRACE),
-            ))
+            empty_directory_grace = directory_cleanup.configured_grace()
         except ValueError:
             log.exception('Invalid empty-directory cleanup configuration; cleanup disabled')
     if DIRECTORY_REPORTS_ENABLED or empty_directory_grace is not None:
