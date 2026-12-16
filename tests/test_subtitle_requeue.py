@@ -130,3 +130,28 @@ class SubtitleRequeueTests(unittest.TestCase):
         self.assertEqual(output.splitlines(), ['file_id=1 extractable en', 'file_id=4 no_eligible_embedded_caption'])
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM subtitle_jobs WHERE status='skipped'").fetchone(), (4,))
+
+    def test_queue_summary_counts_only_listed_jobs_and_preserves_state(self):
+        self.add_job('1', status='finished')
+        self.add_job('2', status='finished')
+        self.add_job('3', status='skipped', listed=0)
+        self.add_job('4', status='pending')
+        self.add_job('5', status='running', backfill=0)
+        with self.db:
+            self.db.execute("INSERT INTO settings VALUES ('subtitle_backfill', '1')")
+        before = self.db.execute('SELECT * FROM subtitle_jobs ORDER BY file_id').fetchall()
+        self.assertEqual(self.cli('queue').splitlines(), [
+            'queue_backfill=1',
+            'new_imports running 1',
+            'backfill finished 2',
+            'backfill pending 1',
+        ])
+        self.assertEqual(self.db.execute('SELECT * FROM subtitle_jobs ORDER BY file_id').fetchall(), before)
+
+    def test_queue_summary_reports_empty_and_uninitialized_state(self):
+        self.assertEqual(self.cli('queue').splitlines(), [
+            'queue_backfill=waiting_for_reconciliation', 'No listed subtitle jobs.',
+        ])
+        with self.db:
+            self.db.execute('DROP TABLE subtitle_jobs')
+        self.assertEqual(self.cli('queue'), 'Subtitle queue has not been initialized.\n')

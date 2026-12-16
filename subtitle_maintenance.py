@@ -32,10 +32,34 @@ def report(db, now):
         print(f'Subgen inference held until {until.isoformat(timespec="seconds")}')
 
 
+def report_queue(db):
+    with db:
+        db.execute('BEGIN')
+        initialized = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subtitle_jobs'"
+        ).fetchone()
+        if not initialized:
+            print('Subtitle queue has not been initialized.')
+            return
+        setting = db.execute("SELECT value FROM settings WHERE key='subtitle_backfill'").fetchone()
+        counts = db.execute("""
+            SELECT backfill, status, count(*) FROM subtitle_jobs
+            WHERE listed=1 GROUP BY backfill, status ORDER BY backfill, status
+        """).fetchall()
+
+    print(f'queue_backfill={setting[0] if setting else "waiting_for_reconciliation"}')
+    if not counts:
+        print('No listed subtitle jobs.')
+    for backfill, status, count in counts:
+        origin = 'backfill' if backfill else 'new_imports'
+        print(f'{origin} {status} {count}')
+
+
 def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     actions.add_parser('status')
+    actions.add_parser('queue', help='show job counts for new imports and backfill')
     actions.add_parser('pause').add_argument('scope', choices=('backfill', 'all'))
     actions.add_parser('resume')
     requeue = actions.add_parser('requeue', help='preview or reset selected failed or skipped jobs')
@@ -57,6 +81,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     mode = 'rw' if write else 'ro'
     try:
         with closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode={mode}', uri=True, timeout=5)) as db:
+            if args.action == 'queue':
+                report_queue(db)
+                return
             if args.action == 'requeue':
                 selection = dict(status=args.status, reason=args.reason, file_ids=args.file_id,
                                  backfill_only=args.backfill_only)
