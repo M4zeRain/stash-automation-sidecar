@@ -119,3 +119,15 @@ The report covers events seen while tracking is enabled. It keeps past
 observations in SQLite across restarts. Confirm the directory's current
 contents before acting on a report. Directory reporting makes no changes
 to media, subtitles or Stash.
+
+To find empty directories that predate tracking, run a one-time audit.
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --audit-empty
+```
+
+The audit checks the configured watched roots even when event reporting is
+disabled. It excludes the roots themselves, skips symlinks and other
+filesystem devices, and exits with an error if it cannot complete. Findings
+are written to standard output only. The audit walks the directory tree once
+on demand.

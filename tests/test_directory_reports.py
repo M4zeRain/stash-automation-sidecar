@@ -85,3 +85,20 @@ class DirectoryReportsTests(unittest.TestCase):
         self.watcher.dispatch(DirDeletedEvent(str(self.folder)))
         self.settle()
         self.assertEqual(self.findings(), {})
+
+    def test_audit_finds_existing_empties_without_writing_reports(self):
+        nested = self.folder / 'nested'
+        nested.mkdir()
+        outside = self.temp / 'outside'
+        outside.mkdir()
+        (self.folder / 'link').symlink_to(outside, target_is_directory=True)
+        other_root = self.root / 'other'
+        other_root.mkdir()
+        media = Media((self.root, other_root), self.sentinel)
+        self.assertEqual(list(directory_reports.audit_empty(media)), [nested])
+        self.assertEqual(self.findings(), {})
+
+    def test_audit_requires_the_media_sentinel(self):
+        self.sentinel.unlink()
+        with self.assertRaisesRegex(OSError, 'sentinel'):
+            list(directory_reports.audit_empty(self.reports.media))
