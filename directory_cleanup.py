@@ -19,6 +19,27 @@ def grace_seconds(value):
     return seconds
 
 
+def configured_grace():
+    return grace_seconds(os.getenv('AUTOMATION_EMPTY_DIRECTORY_GRACE_SECONDS', str(DEFAULT_GRACE)))
+
+
+def queue_status(db, *, now, grace):
+    """Report when each queued directory can next be checked."""
+    for name, observed, retry_at in db.execute("""
+        SELECT c.path, r.observed_at, c.retry_at
+        FROM directory_cleanup_candidates AS c JOIN directory_reports AS r ON r.path=c.path
+        WHERE r.finding='empty'
+        ORDER BY max(r.observed_at + ?, c.retry_at), c.path
+    """, (grace,)):
+        if retry_at > now:
+            state = 'waiting_for_retry'
+        elif observed > now - grace:
+            state = 'waiting_for_grace'
+        else:
+            state = 'ready_for_check'
+        yield dict(path=name, state=state, observed_at=observed, next_check_at=max(observed + grace, retry_at))
+
+
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS directory_cleanup_candidates (
         path TEXT PRIMARY KEY, device TEXT NOT NULL, inode TEXT NOT NULL,
