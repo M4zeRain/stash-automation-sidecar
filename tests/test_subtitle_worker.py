@@ -15,6 +15,8 @@ import wave
 import requests
 
 import automation
+import directory_cleanup
+import directory_reports
 import subgen_client
 import subtitle_files
 import subtitle_queue
@@ -597,6 +599,38 @@ class WorkerTests(unittest.TestCase):
                     self.worker.maintain_outputs()
                 self.assertFalse(self.caption.exists())
                 self.assertEqual(self.folder.exists(), directory_exists)
+
+    def test_srt_only_cleanup_hands_off_unchanged_empty_directory(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                self.folder = self.root / str(changed)
+                self.folder.mkdir()
+                self.video = self.folder / 'example.mkv'
+                self.caption = self.folder / 'example.en.srt'
+                self.published()
+                self.video.unlink()
+                directory_reports.initialize(self.db)
+                reports = directory_reports.DirectoryReports(self.media, automation.EXTENSIONS, 0)
+                self.worker.config = replace(self.config, cleanup_mode='srt')
+                self.worker.on_caption_removed = reports.note_owned_caption_removal
+                self.db.execute('UPDATE subtitle_outputs SET missing_since=1000')
+                self.db.commit()
+                with patch.object(subtitle_worker, 'time') as clock:
+                    clock.time.return_value = 1300
+                    self.worker.maintain_outputs()
+                self.assertFalse(self.caption.exists())
+                self.assertTrue(self.folder.is_dir())
+                if changed:
+                    self.folder.rename(self.root / 'moved-original')
+                    self.folder.mkdir()
+                # A normal watcher event can arrive before the directory queue settles.
+                reports.note(self.folder)
+                reports.settle(self.db)
+                now = time.time()
+                directory_cleanup.clean_due(self.db, self.media, reports.remove_empty, now=now + 5, grace=60)
+                self.assertTrue(self.folder.is_dir())
+                directory_cleanup.clean_due(self.db, self.media, reports.remove_empty, now=now + 61, grace=60)
+                self.assertEqual(self.folder.is_dir(), changed)
 
     def test_worker_removes_only_tracked_srt_from_shared_directory_and_logs_why(self):
         self.published()

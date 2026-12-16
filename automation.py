@@ -745,8 +745,10 @@ def main():
             log.exception('Invalid subtitle worker configuration; Stash jobs can still proceed')
         else:
             media = subtitle_files.Media(ROOTS, MEDIA_SENTINEL)
+            on_caption_removed = reports.note_owned_caption_removal if empty_directory_grace is not None else None
             worker = threading.Thread(target=subtitle_worker.run, args=(DB_PATH, media, config, stop),
-                                      kwargs={'stable_seconds': STABLE, 'cleanup_grace': CLEAN_DELAY},
+                                      kwargs={'stable_seconds': STABLE, 'cleanup_grace': CLEAN_DELAY,
+                                              'on_caption_removed': on_caption_removed},
                                       name='subtitle-worker', daemon=True)
             worker.start()
     last = 0

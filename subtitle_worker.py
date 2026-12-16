@@ -79,7 +79,8 @@ class Deferred(RuntimeError):
 
 
 class Worker:
-    def __init__(self, db, media, config, admission, subgen, stop, *, stable_seconds, cleanup_grace, owner=None):
+    def __init__(self, db, media, config, admission, subgen, stop, *, stable_seconds, cleanup_grace,
+                 owner=None, on_caption_removed=None):
         self.db = db
         self.media = media
         self.config = config
@@ -88,6 +89,7 @@ class Worker:
         self.stop = stop
         self.stable_seconds = stable_seconds
         self.cleanup_grace = cleanup_grace
+        self.on_caption_removed = on_caption_removed
         self.owner = owner
 
     def run_once(self):
@@ -329,6 +331,8 @@ class Worker:
                 log.warning('Could not recover staged subtitle: %s', exc)
         if self.config.cleanup_mode == 'off':
             return
+        remove_directory = self.config.cleanup_mode == 'srt-and-directory'
+        on_caption_removed = self.on_caption_removed if not remove_directory else None
         now = time.time()
         rows = self.db.execute(f'''
             SELECT {subtitle_files.OUTPUT_FIELDS}, missing_since FROM subtitle_outputs
@@ -339,7 +343,7 @@ class Worker:
             try:
                 subtitle_files.cleanup(
                     self.db, self.media, output, missing_since, now=now, grace=self.cleanup_grace,
-                    remove_empty_directory=self.config.cleanup_mode == 'srt-and-directory',
+                    remove_empty_directory=remove_directory, on_caption_removed=on_caption_removed,
                 )
             except OSError as exc:
                 with self.db:
@@ -348,7 +352,7 @@ class Worker:
                 log.warning('Generated subtitle cleanup deferred: %s', exc)
 
 
-def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace):
+def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace, on_caption_removed=None):
     with (subtitle_queue.worker_slot(db_path) as owner,
           closing(sqlite3.connect(db_path, timeout=30)) as db, requests.Session() as http):
         log.info('Generated subtitle cleanup mode=%s', config.cleanup_mode)
@@ -360,7 +364,8 @@ def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace):
                                             config.sleeping_gib, config.loaded_gib, config.full_avg60)
         subgen = subgen_client.Subgen(http, config.url, config.asr_timeout)
         worker = Worker(db, media, config, admission, subgen, stop,
-                        stable_seconds=stable_seconds, cleanup_grace=cleanup_grace, owner=owner)
+                        stable_seconds=stable_seconds, cleanup_grace=cleanup_grace, owner=owner,
+                        on_caption_removed=on_caption_removed)
         while not stop.wait(POLL_SECONDS):
             try:
                 worker.run_once()
