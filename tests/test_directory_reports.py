@@ -1,0 +1,87 @@
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from watchdog.events import DirCreatedEvent, DirDeletedEvent, FileCreatedEvent, FileDeletedEvent, FileMovedEvent
+
+import automation
+import directory_reports
+from subtitle_files import Media
+
+
+class DirectoryReportsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(TemporaryDirectory()))
+        self.root = self.temp / 'media'
+        self.root.mkdir()
+        self.sentinel = self.temp / 'volume-ok'
+        self.sentinel.touch()
+        self.db_path = self.temp / 'state.db'
+        self.db = self.enterContext(closing(sqlite3.connect(self.db_path)))
+        directory_reports.initialize(self.db)
+        self.reports = directory_reports.DirectoryReports(
+            Media((self.root,), self.sentinel), automation.EXTENSIONS, 120,
+        )
+        self.enterContext(patch.object(automation, 'ROOTS', (self.root,)))
+        self.watcher = automation.Handler(self.reports)
+        self.folder = self.root / 'downloads'
+        self.folder.mkdir()
+
+    def findings(self):
+        return dict(self.db.execute("SELECT path, finding FROM directory_reports"))
+
+    def settle(self):
+        with patch.object(directory_reports.time, 'monotonic', return_value=10**12):
+            self.reports.settle(self.db)
+
+    def test_empty_directory_is_debounced_and_later_invalidated(self):
+        self.watcher.dispatch(DirCreatedEvent(str(self.folder)))
+        self.reports.settle(self.db)
+        self.assertEqual(self.findings(), {})
+        self.settle()
+        self.assertEqual(self.findings(), {str(self.folder): 'empty'})
+        with closing(sqlite3.connect(self.db_path)) as reopened:
+            self.assertEqual(reopened.execute("SELECT finding FROM directory_reports").fetchone(), ('empty',))
+        download = self.folder / 'video.part'
+        download.touch()
+        self.watcher.dispatch(FileCreatedEvent(str(download)))
+        self.settle()
+        self.assertEqual(self.findings(), {})
+
+    def test_move_within_library_reports_only_the_source_leftovers(self):
+        target = self.root / 'target'
+        target.mkdir()
+        moved = target / 'video.mp4'
+        moved.touch()
+        remaining = self.folder / 'info.txt'
+        remaining.write_text('keep this')
+        self.watcher.dispatch(FileMovedEvent(str(self.folder / moved.name), str(moved)))
+        self.settle()
+        self.assertEqual(self.findings(), {str(self.folder): 'leftovers'})
+        self.assertEqual(remaining.read_text(), 'keep this')
+
+    def test_unavailable_volume_holds_observation_until_restored(self):
+        media_path = self.folder / 'video.mp4'
+        (self.folder / 'cover.txt').touch()
+        self.watcher.dispatch(FileDeletedEvent(str(media_path)))
+        self.sentinel.unlink()
+        self.settle()
+        self.assertEqual(self.findings(), {})
+        self.sentinel.touch()
+        self.settle()
+        self.assertEqual(self.findings(), {str(self.folder): 'leftovers'})
+
+    def test_removed_tree_clears_nested_observations(self):
+        nested = self.folder / 'nested'
+        nested.mkdir()
+        self.watcher.dispatch(DirCreatedEvent(str(nested)))
+        self.settle()
+        self.assertEqual(self.findings(), {str(nested): 'empty'})
+        nested.rmdir()
+        self.folder.rmdir()
+        self.watcher.dispatch(DirDeletedEvent(str(self.folder)))
+        self.settle()
+        self.assertEqual(self.findings(), {})
