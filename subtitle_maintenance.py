@@ -56,17 +56,38 @@ def report_queue(db):
         print(f'{origin} {status} {count}')
 
 
-def report_jobs(db, *, status, backfill_only):
-    for file_id, backfill, attempts, skip_reason, last_error in db.execute("""
-        SELECT file_id, backfill, attempts, skip_reason, last_error
+FILE_SCENES = """
+query($path: String!) {
+    findFiles(file_filter: {path: {value: $path, modifier: EQUALS}}) {
+        files { id ... on VideoFile { scenes { id } } }
+    }
+}
+"""
+
+
+def lookup_scene_ids(file_id, path):
+    from automation import gql
+
+    files = gql(FILE_SCENES, {'path': path})['findFiles']['files']
+    # A different file may have taken the original path before reconciliation.
+    return sorted({scene['id'] for file in files if file['id'] == file_id for scene in file.get('scenes', [])})
+
+
+def report_jobs(db, *, status, backfill_only, scene_ids=False):
+    rows = db.execute("""
+        SELECT file_id, path, backfill, attempts, skip_reason, last_error
         FROM subtitle_jobs
         WHERE listed=1 AND status=? AND (NOT ? OR backfill=1)
         ORDER BY imported_at DESC, file_id
-    """, (status, backfill_only)):
-        print(json.dumps(dict(
+    """, (status, backfill_only)).fetchall()
+    for file_id, path, backfill, attempts, skip_reason, last_error in rows:
+        record = dict(
             file_id=file_id, status=status, origin='backfill' if backfill else 'new_imports',
             attempts=attempts, skip_reason=skip_reason, last_error=last_error,
-        )))
+        )
+        if scene_ids:
+            record['scene_ids'] = lookup_scene_ids(file_id, path)
+        print(json.dumps(record))
 
 
 def main(argv=None, *, db_path=Path('/config/state.db')):
@@ -77,6 +98,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     jobs = actions.add_parser('jobs', help='list reasons for failed or skipped subtitle jobs')
     jobs.add_argument('--status', choices=('failed', 'skipped'), required=True)
     jobs.add_argument('--backfill-only', action='store_true')
+    jobs.add_argument('--scene-ids', action='store_true', help='look up matching scene IDs in Stash')
     actions.add_parser('pause').add_argument('scope', choices=('backfill', 'all'))
     actions.add_parser('resume')
     requeue = actions.add_parser('requeue', help='preview or reset selected failed or skipped jobs')
@@ -102,7 +124,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                 report_queue(db)
                 return
             if args.action == 'jobs':
-                report_jobs(db, status=args.status, backfill_only=args.backfill_only)
+                report_jobs(db, status=args.status, backfill_only=args.backfill_only, scene_ids=args.scene_ids)
                 return
             if args.action == 'requeue':
                 selection = dict(status=args.status, reason=args.reason, file_ids=args.file_id,
@@ -134,7 +156,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
             elif args.action == 'resume':
                 subtitle_queue.set_pause(db, 'none')
             report(db, time.time())
-    except (OSError, sqlite3.Error, ValueError) as exc:
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
         raise SystemExit(f'Subtitle maintenance could not read or update the queue. {exc}') from exc
 
 

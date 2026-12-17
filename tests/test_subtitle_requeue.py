@@ -175,3 +175,23 @@ class SubtitleRequeueTests(unittest.TestCase):
         self.assertEqual(json.loads(self.cli('jobs', '--status', 'skipped', '--backfill-only'))['file_id'], '2')
         self.assertEqual(json.loads(self.cli('jobs', '--status', 'failed'))['last_error'], 'invalid interval')
         self.assertEqual(self.db.execute('SELECT * FROM subtitle_jobs ORDER BY file_id').fetchall(), before)
+
+    def test_job_scene_lookup_is_opt_in_and_keeps_jobs_for_removed_or_replaced_files(self):
+        paths = {file_id: self.add_job(file_id) for file_id in ('1', '2', '3')}
+        responses = [
+            {'findFiles': {'files': [{'id': '1', 'scenes': [{'id': '801'}, {'id': '301'}]}]}},
+            {'findFiles': {'files': []}},
+            {'findFiles': {'files': [{'id': '99', 'scenes': [{'id': '420'}]}]}},
+        ]
+        with patch.object(automation, 'gql', side_effect=responses) as gql:
+            result = list(map(json.loads, self.cli('jobs', '--status', 'failed').splitlines()))
+            self.assertTrue(all('scene_ids' not in row for row in result))
+            gql.assert_not_called()
+            result = list(map(json.loads, self.cli('jobs', '--status', 'failed', '--scene-ids').splitlines()))
+
+        self.assertEqual([(row['file_id'], row['scene_ids']) for row in result], [
+            ('1', ['301', '801']), ('2', []), ('3', []),
+        ])
+        self.assertEqual([request.args[1] for request in gql.call_args_list], [
+            {'path': str(paths[file_id])} for file_id in ('1', '2', '3')
+        ])
