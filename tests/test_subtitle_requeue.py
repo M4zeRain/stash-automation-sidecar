@@ -168,9 +168,9 @@ class SubtitleRequeueTests(unittest.TestCase):
         self.assertNotIn('private-fixture', output)
         self.assertEqual(list(map(json.loads, output.splitlines())), [
             dict(file_id='1', status='skipped', origin='new_imports', attempts=4,
-                 skip_reason='no_audio', last_error=None),
+                 skip_reason='no_audio', last_error=None, detected_language='en'),
             dict(file_id='2', status='skipped', origin='backfill', attempts=4,
-                 skip_reason=None, last_error='Subgen returned no subtitle cues'),
+                 skip_reason=None, last_error='Subgen returned no subtitle cues', detected_language='en'),
         ])
         self.assertEqual(json.loads(self.cli('jobs', '--status', 'skipped', '--backfill-only'))['file_id'], '2')
         self.assertEqual(json.loads(self.cli('jobs', '--status', 'failed'))['last_error'], 'invalid interval')
@@ -195,3 +195,21 @@ class SubtitleRequeueTests(unittest.TestCase):
         self.assertEqual([request.args[1] for request in gql.call_args_list], [
             {'path': str(paths[file_id])} for file_id in ('1', '2', '3')
         ])
+
+    def test_job_listing_can_filter_by_source_language_across_job_statuses(self):
+        self.add_job('1', status='finished')
+        self.add_job('2', status='pending')
+        self.add_job('3', status='finished')
+        self.add_job('4', status='finished', listed=0)
+        self.add_job('5', status='finished')
+        with self.db:
+            self.db.execute("UPDATE subtitle_jobs SET language='fr' WHERE file_id IN ('1', '2', '4')")
+            self.db.execute("UPDATE subtitle_jobs SET language=NULL WHERE file_id='5'")
+
+        result = list(map(json.loads, self.cli('jobs', '--language', 'FR').splitlines()))
+        self.assertEqual([(row['file_id'], row['status'], row['detected_language']) for row in result], [
+            ('1', 'finished', 'fr'), ('2', 'pending', 'fr'),
+        ])
+        self.assertEqual(json.loads(self.cli('jobs', '--language', 'fr', '--status', 'finished'))['file_id'], '1')
+        finished = list(map(json.loads, self.cli('jobs', '--status', 'finished').splitlines()))
+        self.assertIsNone(next(row for row in finished if row['file_id'] == '5')['detected_language'])

@@ -73,17 +73,18 @@ def lookup_scene_ids(file_id, path):
     return sorted({scene['id'] for file in files if file['id'] == file_id for scene in file.get('scenes', [])})
 
 
-def report_jobs(db, *, status, backfill_only, scene_ids=False):
+def report_jobs(db, *, status, language, backfill_only, scene_ids=False):
     rows = db.execute("""
-        SELECT file_id, path, backfill, attempts, skip_reason, last_error
+        SELECT file_id, path, status, backfill, attempts, skip_reason, last_error, language
         FROM subtitle_jobs
-        WHERE listed=1 AND status=? AND (NOT ? OR backfill=1)
+        WHERE listed=1 AND (:status IS NULL OR status=:status)
+            AND (:language IS NULL OR language=:language) AND (NOT :backfill_only OR backfill=1)
         ORDER BY imported_at DESC, file_id
-    """, (status, backfill_only)).fetchall()
-    for file_id, path, backfill, attempts, skip_reason, last_error in rows:
+    """, dict(status=status, language=language, backfill_only=backfill_only)).fetchall()
+    for file_id, path, job_status, backfill, attempts, skip_reason, last_error, detected_language in rows:
         record = dict(
-            file_id=file_id, status=status, origin='backfill' if backfill else 'new_imports',
-            attempts=attempts, skip_reason=skip_reason, last_error=last_error,
+            file_id=file_id, status=job_status, origin='backfill' if backfill else 'new_imports',
+            attempts=attempts, skip_reason=skip_reason, last_error=last_error, detected_language=detected_language,
         )
         if scene_ids:
             record['scene_ids'] = lookup_scene_ids(file_id, path)
@@ -95,8 +96,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     actions = parser.add_subparsers(dest='action', required=True)
     actions.add_parser('status')
     actions.add_parser('queue', help='show job counts for new imports and backfill')
-    jobs = actions.add_parser('jobs', help='list reasons for failed or skipped subtitle jobs')
-    jobs.add_argument('--status', choices=('failed', 'skipped'), required=True)
+    jobs = actions.add_parser('jobs', help='list subtitle jobs by status or detected language')
+    jobs.add_argument('--status', choices=('pending', 'running', 'finished', 'failed', 'skipped'))
+    jobs.add_argument('--language', type=str.lower, help='match a stored detected language code')
     jobs.add_argument('--backfill-only', action='store_true')
     jobs.add_argument('--scene-ids', action='store_true', help='look up matching scene IDs in Stash')
     actions.add_parser('pause').add_argument('scope', choices=('backfill', 'all'))
@@ -111,6 +113,8 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     audit = actions.add_parser('audit-embedded', help='inspect listed historical skips for extractable tracks')
     audit.add_argument('--file-id', action='append', default=[])
     args = parser.parse_args(argv)
+    if args.action == 'jobs' and not (args.status or args.language):
+        jobs.error('provide --status or --language')
     if args.action == 'requeue':
         if not (args.status or args.reason or args.file_id):
             requeue.error('provide --status, --reason, or --file-id')
@@ -124,7 +128,8 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                 report_queue(db)
                 return
             if args.action == 'jobs':
-                report_jobs(db, status=args.status, backfill_only=args.backfill_only, scene_ids=args.scene_ids)
+                report_jobs(db, status=args.status, language=args.language,
+                            backfill_only=args.backfill_only, scene_ids=args.scene_ids)
                 return
             if args.action == 'requeue':
                 selection = dict(status=args.status, reason=args.reason, file_ids=args.file_id,

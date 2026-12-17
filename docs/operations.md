@@ -93,6 +93,17 @@ identifies `/scenes/123` in the Stash UI. An empty array means no scene matched
 the stored file ID and path at lookup time. The job and its reason still
 appear when its file is gone.
 
+Use `--language` to match a stored source-audio language code across all job
+statuses, or combine it with `--status` to narrow the results.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance jobs --language fr --status finished --scene-ids
+```
+
+`detected_language` is the recorded source-audio label. It can be null when
+the worker did not run language detection, such as when it extracted an
+embedded caption.
+
 ## Selective subtitle requeue
 
 `requeue` previews listed jobs by default. Select them by `--status`, exact
