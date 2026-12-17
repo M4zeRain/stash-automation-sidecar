@@ -70,6 +70,16 @@ The summary counts listed jobs by status for new imports and backfill.
 and running counts show whether any backfill work remains. The command
 reads a SQLite snapshot without contacting Stash or Subgen.
 
+Add `--timing` to see the configured backfill interval, the last backfill
+inference submission, and any active cooldown deadline in UTC.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance queue --timing
+```
+
+The cooldown applies to backfill. Ready new imports can still run when they
+meet the worker's other claim conditions.
+
 To inspect the jobs behind those counts, use the read-only job listing.
 
 ```sh

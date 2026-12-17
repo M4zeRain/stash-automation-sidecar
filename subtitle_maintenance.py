@@ -33,7 +33,7 @@ def report(db, now):
         print(f'Subgen inference held until {until.isoformat(timespec="seconds")}')
 
 
-def report_queue(db):
+def report_queue(db, *, timing=False):
     with db:
         db.execute('BEGIN')
         initialized = db.execute(
@@ -47,13 +47,32 @@ def report_queue(db):
             SELECT backfill, status, count(*) FROM subtitle_jobs
             WHERE listed=1 GROUP BY backfill, status ORDER BY backfill, status
         """).fetchall()
+        if timing:
+            submission = db.execute("SELECT value FROM settings WHERE key='subtitle_backfill_at'").fetchone()
 
     print(f'queue_backfill={setting[0] if setting else "waiting_for_reconciliation"}')
+    if timing:
+        report_backfill_timing(submission)
     if not counts:
         print('No listed subtitle jobs.')
     for backfill, status, count in counts:
         origin = 'backfill' if backfill else 'new_imports'
         print(f'{origin} {status} {count}')
+
+
+def report_backfill_timing(submission):
+    from subtitle_worker import configured_backfill_interval
+
+    interval = configured_backfill_interval()
+    print(f'backfill_interval_seconds={interval:g}')
+    if not submission:
+        print('last_backfill_inference=none backfill_cooldown_until=none')
+        return
+    last = float(submission[0])
+    last_utc = datetime.fromtimestamp(last, timezone.utc).isoformat()
+    end = last + interval
+    cooldown_until = datetime.fromtimestamp(end, timezone.utc).isoformat() if end > time.time() else 'none'
+    print(f'last_backfill_inference={last_utc} backfill_cooldown_until={cooldown_until}')
 
 
 FILE_SCENES = """
@@ -98,7 +117,8 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     actions.add_parser('status')
-    actions.add_parser('queue', help='show job counts for new imports and backfill')
+    queue = actions.add_parser('queue', help='show job counts for new imports and backfill')
+    queue.add_argument('--timing', action='store_true', help='show subtitle backfill cooldown timing')
     jobs = actions.add_parser('jobs', help='list subtitle jobs by status or detected language')
     jobs.add_argument('--status', choices=('pending', 'running', 'finished', 'failed', 'skipped'))
     jobs.add_argument('--language', type=str.lower, help='match a stored detected language code')
@@ -128,7 +148,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     try:
         with closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode={mode}', uri=True, timeout=5)) as db:
             if args.action == 'queue':
-                report_queue(db)
+                report_queue(db, timing=args.timing)
                 return
             if args.action == 'jobs':
                 report_jobs(db, status=args.status, language=args.language,

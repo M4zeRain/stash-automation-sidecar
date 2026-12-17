@@ -33,6 +33,10 @@ def number(key, default, *, minimum=0):
     return value
 
 
+def configured_backfill_interval():
+    return number('AUTOMATION_SUBTITLE_BACKFILL_INTERVAL_SECONDS', 900)
+
+
 def configured_cleanup_mode():
     value = os.getenv('AUTOMATION_SUBTITLE_CLEANUP', 'off').strip().lower()
     mode = {'0': 'off', '1': 'srt-and-directory'}.get(value, value)
@@ -68,7 +72,7 @@ class Config:
             number('AUTOMATION_SUBTITLE_MAX_MEMORY_PSI', 2),
             number('AUTOMATION_SUBTITLE_ASR_TIMEOUT_SECONDS', 18_060, minimum=1),
             number('AUTOMATION_SUBTITLE_MAX_DURATION_SECONDS', 14_400, minimum=1),
-            number('AUTOMATION_SUBTITLE_BACKFILL_INTERVAL_SECONDS', 900),
+            configured_backfill_interval(),
             configured_cleanup_mode(),
             CaptionPolicy.from_env() if switch('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED') else None,
         )
