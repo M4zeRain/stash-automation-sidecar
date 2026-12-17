@@ -227,3 +227,19 @@ class SubtitleRequeueTests(unittest.TestCase):
             ('2', None, None),
         ])
         self.assertNotIn('retry_at', json.loads(self.cli('jobs', '--status', 'failed')))
+
+    def test_queue_timing_reports_active_and_elapsed_backfill_cooldown(self):
+        with patch.dict('os.environ', AUTOMATION_SUBTITLE_BACKFILL_INTERVAL_SECONDS='180'):
+            self.assertIn('last_backfill_inference=none backfill_cooldown_until=none', self.cli('queue', '--timing'))
+            with self.db:
+                self.db.execute("INSERT INTO settings VALUES ('subtitle_backfill_at', '60')")
+            with patch.object(subtitle_maintenance.time, 'time', return_value=200):
+                self.assertIn('backfill_interval_seconds=180', self.cli('queue', '--timing'))
+                self.assertIn(
+                    'last_backfill_inference=1970-01-01T00:01:00+00:00 '
+                    'backfill_cooldown_until=1970-01-01T00:04:00+00:00',
+                    self.cli('queue', '--timing'),
+                )
+            with patch.object(subtitle_maintenance.time, 'time', return_value=240):
+                self.assertIn('backfill_cooldown_until=none', self.cli('queue', '--timing'))
+        self.assertNotIn('backfill_interval_seconds', self.cli('queue'))
