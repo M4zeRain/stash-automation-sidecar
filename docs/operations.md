@@ -70,6 +70,18 @@ The summary counts listed jobs by status for new imports and backfill.
 and running counts show whether any backfill work remains. The command
 reads a SQLite snapshot without contacting Stash or Subgen.
 
+To inspect the jobs behind those counts, use the read-only job listing.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance jobs --status skipped
+docker compose exec -T stash-automation python -m subtitle_maintenance jobs --status failed --backfill-only
+```
+
+The command prints one JSON record per listed job, with its Stash file ID,
+origin, attempt count, recorded skip reason and last error. It includes skips
+that the requeue command protects, such as a file with no audio. Older jobs
+can have a null skip reason. The stored error text can provide more detail.
+
 ## Selective subtitle requeue
 
 `requeue` previews listed jobs by default. Select them by `--status`, exact
