@@ -104,6 +104,11 @@ docker compose exec -T stash-automation python -m subtitle_maintenance jobs --la
 the worker did not run language detection, such as when it extracted an
 embedded caption.
 
+Use `jobs --status pending` to see the last recorded deferral or failure
+and the earliest retry time in UTC. A null `retry_at` means the job has no
+per-job delay. Resource checks, a pause, or the backfill interval can still
+delay the next claim.
+
 ## Selective subtitle requeue
 
 `requeue` previews listed jobs by default. Select them by `--status`, exact
