@@ -59,6 +59,11 @@ Install the requirements and FFmpeg, then run
 the image with networking disabled. Release changes go through pull request
 review and manual deployment.
 
+The image build installs the Python versions pinned in `requirements.txt`
+and checks that they are compatible. Update the pins through a reviewed
+pull request and verify the container check. The Python base image and
+Debian packages follow their upstream repositories.
+
 ## License
 
 [BSD Zero Clause License (0BSD)](LICENSE).
