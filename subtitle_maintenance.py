@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 import time
@@ -55,11 +56,27 @@ def report_queue(db):
         print(f'{origin} {status} {count}')
 
 
+def report_jobs(db, *, status, backfill_only):
+    for file_id, backfill, attempts, skip_reason, last_error in db.execute("""
+        SELECT file_id, backfill, attempts, skip_reason, last_error
+        FROM subtitle_jobs
+        WHERE listed=1 AND status=? AND (NOT ? OR backfill=1)
+        ORDER BY imported_at DESC, file_id
+    """, (status, backfill_only)):
+        print(json.dumps(dict(
+            file_id=file_id, status=status, origin='backfill' if backfill else 'new_imports',
+            attempts=attempts, skip_reason=skip_reason, last_error=last_error,
+        )))
+
+
 def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     actions.add_parser('status')
     actions.add_parser('queue', help='show job counts for new imports and backfill')
+    jobs = actions.add_parser('jobs', help='list reasons for failed or skipped subtitle jobs')
+    jobs.add_argument('--status', choices=('failed', 'skipped'), required=True)
+    jobs.add_argument('--backfill-only', action='store_true')
     actions.add_parser('pause').add_argument('scope', choices=('backfill', 'all'))
     actions.add_parser('resume')
     requeue = actions.add_parser('requeue', help='preview or reset selected failed or skipped jobs')
@@ -83,6 +100,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
         with closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode={mode}', uri=True, timeout=5)) as db:
             if args.action == 'queue':
                 report_queue(db)
+                return
+            if args.action == 'jobs':
+                report_jobs(db, status=args.status, backfill_only=args.backfill_only)
                 return
             if args.action == 'requeue':
                 selection = dict(status=args.status, reason=args.reason, file_ids=args.file_id,

@@ -1,5 +1,6 @@
 from contextlib import closing, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import sqlite3
 import stat
@@ -155,3 +156,22 @@ class SubtitleRequeueTests(unittest.TestCase):
         with self.db:
             self.db.execute('DROP TABLE subtitle_jobs')
         self.assertEqual(self.cli('queue'), 'Subtitle queue has not been initialized.\n')
+
+    def test_job_listing_includes_protected_and_historical_skips_without_changing_state(self):
+        self.add_job('1', status='skipped', reason='no_audio', backfill=0)
+        self.add_job('2', status='skipped', error='Subgen returned no subtitle cues')
+        self.add_job('3', status='skipped', listed=0)
+        self.add_job('4', status='failed', error='invalid interval')
+        before = self.db.execute('SELECT * FROM subtitle_jobs ORDER BY file_id').fetchall()
+
+        output = self.cli('jobs', '--status', 'skipped')
+        self.assertNotIn('private-fixture', output)
+        self.assertEqual(list(map(json.loads, output.splitlines())), [
+            dict(file_id='1', status='skipped', origin='new_imports', attempts=4,
+                 skip_reason='no_audio', last_error=None),
+            dict(file_id='2', status='skipped', origin='backfill', attempts=4,
+                 skip_reason=None, last_error='Subgen returned no subtitle cues'),
+        ])
+        self.assertEqual(json.loads(self.cli('jobs', '--status', 'skipped', '--backfill-only'))['file_id'], '2')
+        self.assertEqual(json.loads(self.cli('jobs', '--status', 'failed'))['last_error'], 'invalid interval')
+        self.assertEqual(self.db.execute('SELECT * FROM subtitle_jobs ORDER BY file_id').fetchall(), before)
