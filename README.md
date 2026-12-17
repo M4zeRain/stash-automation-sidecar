@@ -59,10 +59,10 @@ Install the requirements and FFmpeg, then run
 the image with networking disabled. Release changes go through pull request
 review and manual deployment.
 
-The image build installs the Python versions pinned in `requirements.txt`
-and checks that they are compatible. Update the pins through a reviewed
-pull request and verify the container check. The Python base image and
-Debian packages follow their upstream repositories.
+The Dockerfile pins the Python base image by digest. The build also installs
+the package versions in `requirements.txt` and checks their compatibility.
+Update these pins through a reviewed pull request and verify the container
+check. Debian packages still come from the base image's configured repositories.
 
 ## License
 
