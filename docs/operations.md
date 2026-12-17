@@ -82,6 +82,17 @@ origin, attempt count, recorded skip reason and last error. It includes skips
 that the requeue command protects, such as a file with no audio. Older jobs
 can have a null skip reason. The stored error text can provide more detail.
 
+Add `--scene-ids` to look up matching Stash scenes for each listed job.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance jobs --status failed --scene-ids
+```
+
+This opt-in lookup reads Stash GraphQL. A `scene_ids` entry such as `["123"]`
+identifies `/scenes/123` in the Stash UI. An empty array means no scene matched
+the stored file ID and path at lookup time. The job and its reason still
+appear when its file is gone.
+
 ## Selective subtitle requeue
 
 `requeue` previews listed jobs by default. Select them by `--status`, exact
