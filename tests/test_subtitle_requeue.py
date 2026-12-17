@@ -213,3 +213,17 @@ class SubtitleRequeueTests(unittest.TestCase):
         self.assertEqual(json.loads(self.cli('jobs', '--language', 'fr', '--status', 'finished'))['file_id'], '1')
         finished = list(map(json.loads, self.cli('jobs', '--status', 'finished').splitlines()))
         self.assertIsNone(next(row for row in finished if row['file_id'] == '5')['detected_language'])
+
+    def test_pending_job_listing_shows_retry_time_only_for_pending_jobs(self):
+        self.add_job('1', status='pending', error='waiting for stable media')
+        self.add_job('2', status='pending')
+        self.add_job('3', status='failed')
+        with self.db:
+            self.db.execute("UPDATE subtitle_jobs SET retry_at=60.25 WHERE file_id IN ('1', '3')")
+
+        results = list(map(json.loads, self.cli('jobs', '--status', 'pending').splitlines()))
+        self.assertEqual([(job['file_id'], job['retry_at'], job['last_error']) for job in results], [
+            ('1', '1970-01-01T00:01:00.250000+00:00', 'waiting for stable media'),
+            ('2', None, None),
+        ])
+        self.assertNotIn('retry_at', json.loads(self.cli('jobs', '--status', 'failed')))

@@ -75,17 +75,20 @@ def lookup_scene_ids(file_id, path):
 
 def report_jobs(db, *, status, language, backfill_only, scene_ids=False):
     rows = db.execute("""
-        SELECT file_id, path, status, backfill, attempts, skip_reason, last_error, language
+        SELECT file_id, path, status, backfill, attempts, skip_reason, last_error, language, retry_at
         FROM subtitle_jobs
         WHERE listed=1 AND (:status IS NULL OR status=:status)
             AND (:language IS NULL OR language=:language) AND (NOT :backfill_only OR backfill=1)
         ORDER BY imported_at DESC, file_id
     """, dict(status=status, language=language, backfill_only=backfill_only)).fetchall()
-    for file_id, path, job_status, backfill, attempts, skip_reason, last_error, detected_language in rows:
+    for row in rows:
+        file_id, path, job_status, backfill, attempts, skip_reason, last_error, detected_language, retry_at = row
         record = dict(
             file_id=file_id, status=job_status, origin='backfill' if backfill else 'new_imports',
             attempts=attempts, skip_reason=skip_reason, last_error=last_error, detected_language=detected_language,
         )
+        if job_status == 'pending':
+            record['retry_at'] = datetime.fromtimestamp(retry_at, timezone.utc).isoformat() if retry_at else None
         if scene_ids:
             record['scene_ids'] = lookup_scene_ids(file_id, path)
         print(json.dumps(record))
