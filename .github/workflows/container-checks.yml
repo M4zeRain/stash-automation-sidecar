@@ -26,8 +26,15 @@ jobs:
           MEDIA_DIRECTORY: ${{ runner.temp }}
         run: docker compose -f compose.example.yml config --quiet
 
-      - name: Build sidecar image
-        run: docker build --pull --tag stash-automation-sidecar:ci .
+      - name: Build sidecar image from a private source archive
+        run: |
+          set -o pipefail
+          umask 077
+          build_dir=$(mktemp -d)
+          trap 'rm -rf -- "$build_dir"' EXIT
+          git archive --format=tar HEAD | tar --extract --no-same-permissions --directory "$build_dir"
+          test "$(stat -c '%a' "$build_dir/automation.py")" = 600
+          docker build --pull --tag stash-automation-sidecar:ci "$build_dir"
 
       - name: Run isolated regressions in the image
         run: |
