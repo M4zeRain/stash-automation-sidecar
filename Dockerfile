@@ -5,9 +5,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg iso-codes \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    snapshot=20261217T200000Z; \
+    sources=/tmp/debian-snapshot.list; \
+    options="check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg"; \
+    printf '%s\n' \
+        "deb [$options] https://snapshot.debian.org/archive/debian/$snapshot/ trixie main" \
+        "deb [$options] https://snapshot.debian.org/archive/debian/$snapshot/ trixie-updates main" \
+        "deb [$options] https://snapshot.debian.org/archive/debian-security/$snapshot/ trixie-security main" \
+        > "$sources"; \
+    set -- -o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-; \
+    apt-get "$@" --error-on=any update; \
+    apt-get "$@" install -y --no-install-recommends ffmpeg iso-codes; \
+    rm -rf /var/lib/apt/lists/* "$sources"
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
