@@ -30,11 +30,12 @@ jobs:
         run: |
           set -o pipefail
           umask 077
-          build_dir=$(mktemp -d)
-          trap 'rm -rf -- "$build_dir"' EXIT
-          git archive --format=tar HEAD | tar --extract --no-same-permissions --directory "$build_dir"
-          test "$(stat -c '%a' "$build_dir/automation.py")" = 600
-          docker build --pull --tag stash-automation-sidecar:ci "$build_dir"
+          source_dir=$(mktemp -d)
+          trap 'rm -rf -- "$source_dir"' EXIT
+          revision=$(git rev-parse HEAD)
+          archive="$source_dir/stash-automation-source.tar.gz"
+          git archive --format=tar "$revision" | gzip -n > "$archive"
+          bash scripts/build-release-image.sh "$archive" "$revision" stash-automation-sidecar:ci
 
       - name: Run isolated regressions in the image
         run: |
