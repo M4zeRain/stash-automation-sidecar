@@ -29,22 +29,22 @@ separately.
 
 ## Build a reviewed revision
 
-To build an image from a reviewed commit, use the same archive build helper
-as the GitHub container check. Run it from a development checkout on Linux
-with Git, Bash, GNU tar, gzip, and Docker available.
+Package a reviewed commit from a Linux development checkout with Git,
+Bash, GNU tar, and gzip available. Choose an output directory that does
+not already exist. Build locally or copy the directory to a Docker host.
 
 ```sh
-revision=$(git rev-parse --verify 'main^{commit}')
-short_revision=$(git rev-parse --short "$revision")
-git archive --format=tar "$revision" | gzip -n > stash-automation-source.tar.gz
-bash scripts/build-release-image.sh stash-automation-source.tar.gz "$revision" \
-  "stash-automation-sidecar:git-$short_revision"
+bash scripts/package-release-source.sh main ./release-source
+bash ./release-source/build-image.sh
 ```
 
-The helper checks the revision embedded in the archive and in the built
-image label. It prints the image ID to standard output. Keep the source
-archive private if it contains unpublished work. This command builds a local
-image. Apply reviewed releases through the normal operator rollout.
+The bundle contains the Git source archive, full revision, build scripts,
+and SHA-256 manifest. The build verifies those checksums, checks the
+revision embedded in the archive and in the built image label, and
+writes the image ID to `IMAGE_ID`. Pass an image tag to `build-image.sh`
+if you need a tag other than the default derived from the commit. The
+GitHub container check builds through the same scripts. Apply reviewed
+releases through the normal operator rollout.
 
 ## Container health
 
