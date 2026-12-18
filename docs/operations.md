@@ -37,7 +37,8 @@ with Git, Bash, GNU tar, gzip, and Docker available.
 revision=$(git rev-parse --verify 'main^{commit}')
 short_revision=$(git rev-parse --short "$revision")
 git archive --format=tar "$revision" | gzip -n > stash-automation-source.tar.gz
-bash scripts/build-release-image.sh stash-automation-source.tar.gz "$revision"   "stash-automation-sidecar:git-$short_revision"
+bash scripts/build-release-image.sh stash-automation-source.tar.gz "$revision" \
+  "stash-automation-sidecar:git-$short_revision"
 ```
 
 The helper checks the revision embedded in the archive and in the built
