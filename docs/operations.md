@@ -331,9 +331,10 @@ Besides the reasons listed for `regenerate`, a video can be refused with:
 | `not_measured` | The audio could not be decoded. |
 
 The job becomes `skipped` with the reason `little_speech` or `caption_removed`,
-and Stash scans the folder to drop the caption. If you later rename the video,
-the sidecar treats it as new. It then skips it again only if it is under the
-cutoff. To make a caption again, use `requeue` with `--file-id`. A video under
+and Stash scans the folder to drop the caption. A video marked
+`caption_removed` keeps that state when you rename it, unless its content changes.
+One marked `little_speech` is measured again. The [Stash plugin](plugin.md) can
+remove, restore, and regenerate the captions of one scene without a pause. To make a caption again, use `requeue` with `--file-id`. A video under
 the cutoff is skipped again unless you lower the cutoff first.
 
 ## Troubleshooting

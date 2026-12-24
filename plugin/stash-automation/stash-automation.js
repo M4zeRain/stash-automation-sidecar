@@ -1,4 +1,4 @@
-// Shows the Stash Automation sidecar's status in the top bar, on its own page, and in File Info.
+// Shows the Stash Automation sidecar's status in the top bar and on its own page, and manages subtitles in File Info.
 (function () {
   "use strict";
 
@@ -18,6 +18,7 @@
   const PAGE_SIZE = 50;
   const FILES_PER_REQUEST = 20;
   const REFRESH_MS = 15000;
+  const REQUEST_REFRESH_MS = 5000;
 
   const STATES = {
     pending: "Waiting",
@@ -40,6 +41,32 @@
     ambiguous_embedded_caption: "unclear which built-in subtitle to use",
     ambiguous_video_basename: "another video here has the same name",
     preferred_language_unavailable: "preferred language not available",
+  };
+  const REQUESTS = {
+    remove: { waiting: "Will be removed", failed: "Could not remove the subtitle" },
+    regenerate: { waiting: "Will be made again", failed: "Could not make a new subtitle" },
+    restore: { waiting: "Will be restored", failed: "Could not restore the subtitle" },
+    cancel: { failed: "Could not cancel" },
+  };
+  const WAITS_FOR = {
+    video: "after the current video",
+    pause: "when subtitle work is resumed",
+    worker: "in a moment",
+  };
+  const REFUSALS = {
+    being_processed: "the video is being processed",
+    caption_edited_or_missing: "the subtitle file was edited or is missing",
+    no_generated_caption: "Stash Automation has no subtitle for this video",
+    not_finished: "the video is not finished yet",
+    not_listed: "the video is not monitored",
+    backfill_disabled: "older videos are not processed while backfill is off",
+    no_saved_caption: "there is no saved copy",
+    video_changed: "the video has changed since the copy was saved",
+    other_caption_present: "another subtitle is in the way",
+    media_unavailable: "the video or its storage is not available",
+    nothing_to_cancel: "it has already started",
+    changes_off: "Stash Automation cannot change subtitles now",
+    failed: "an error occurred. See the sidecar's log",
   };
   const ERRORS = {
     unreachable: "Cannot reach Stash Automation. Check that it is running and that the address in the plugin settings is correct.",
@@ -186,6 +213,11 @@
     return "Idle";
   }
 
+  function describeRequest({ action, reason, waits_for: waitsFor }) {
+    const wording = REQUESTS[action] || { waiting: action, failed: action };
+    return reason ? `${wording.failed}: ${REFUSALS[reason] || reason}` : `${wording.waiting} ${WAITS_FOR[waitsFor] || ""}`.trim();
+  }
+
   // Shared pieces
 
   function Problem({ result }) {
@@ -330,18 +362,67 @@
 
   // Scene section
 
-  function FileState({ file, record, enabled }) {
+  function FileActions({ record, name, busy, act }) {
+    const [confirming, setConfirming] = React.useState(false);
+    const actions = record.actions || [];
+    const waiting = record.request && !record.request.reason;
+    const button = (label, onClick, variant = "secondary") =>
+      h(Button, { key: label, size: "sm", variant, disabled: busy, onClick, "aria-label": `${label}: ${name}` }, label);
+
+    if (waiting) return h("div", { className: "stash-automation-actions" }, button("Cancel", () => act("cancel")));
+    if (confirming && actions.includes("regenerate")) {
+      return h("div", { className: "stash-automation-confirm", role: "group", "aria-label": "Confirm" },
+        h("p", null, "Make a new subtitle? The video has none until it is ready. The current one is saved, so you can go back to it."),
+        h("div", { className: "stash-automation-actions" },
+          button("Make a new one", () => {
+            setConfirming(false);
+            act("regenerate");
+          }, "primary"),
+          button("Keep this one", () => setConfirming(false))));
+    }
+    if (!actions.length) return null;
+    return h("div", { className: "stash-automation-actions" },
+      actions.includes("remove") && button("Remove", () => act("remove")),
+      actions.includes("regenerate") && button("Regenerate", () => setConfirming(true)),
+      actions.includes("restore") && button(actions.includes("remove") ? "Use previous" : "Restore", () => act("restore")));
+  }
+
+  function FileState({ file, record, enabled, update }) {
+    const [busy, setBusy] = React.useState(false);
+    const [problem, setProblem] = React.useState(null);
+    const [changed, setChanged] = React.useState(false);
+    const result = React.useRef(null);
     let lines;
     if (record?.captions?.length) lines = record.captions.map(describeCaption);
     else if (!enabled) lines = ["Subtitles are turned off in Stash Automation"];
     else if (!record || record.state === "not_monitored") lines = ["Not monitored by Stash Automation"];
     else if (record.state === "finished") lines = ["No subtitle from Stash Automation"];
     else lines = [describeJob(record)];
+
+    async function act(action) {
+      setBusy(true);
+      setProblem(null);
+      result.current?.focus(); // The button that was used disappears.
+      const failure = await update(file.id, action);
+      setBusy(false);
+      if (!failure) setChanged(action !== "cancel");
+      setProblem(failure && (failure.error === "refused"
+        ? describeRequest({ action, reason: failure.detail }) : ERRORS[failure.error] || failure.detail || failure.error));
+    }
+
+    const settled = record && !record.request && ["finished", "skipped"].includes(record.state);
+
     return h("li", null,
       h("div", { className: "stash-automation-name", title: file.path }, fileName(file.path)),
-      h("div", { className: "stash-automation-result" }, lines.map((line, index) => h("div", { key: index }, line)),
+      h("div", { ref: result, tabIndex: -1, className: "stash-automation-result", "aria-live": "polite" },
+        lines.map((line, index) => h("div", { key: index }, line)),
+        record?.request && h("div", { className: record.request.reason ? "stash-automation-problem" : "stash-automation-waiting" },
+          describeRequest(record.request)),
+        problem && h("div", { className: "stash-automation-problem", role: "alert" }, problem),
+        changed && settled && h("div", null, "Reload the page in a minute or two to see this in the player."),
         enabled && !record?.captions?.length && record?.last_error &&
-          h("details", null, h("summary", null, "Details"), h("code", null, record.last_error))));
+          h("details", null, h("summary", null, "Details"), h("code", null, record.last_error))),
+      record && h(FileActions, { record, name: fileName(file.path), busy, act }));
   }
 
   async function askFiles(ids) {
@@ -372,20 +453,52 @@
       return () => observer.disconnect();
     }, []);
 
+    // Only the newest answer counts, so that a slow refresh cannot undo what a button just showed.
+    const turn = React.useRef(0);
+    const refresh = async () => {
+      const mine = ++turn.current;
+      const result = await askFiles(files.map((file) => file.id));
+      if (mine === turn.current) setAnswer(result);
+    };
+
     React.useEffect(() => {
-      if (!open) return;
-      let current = true;
-      askFiles(files.map((file) => file.id)).then((result) => current && setAnswer(result));
+      if (open) refresh();
       return () => {
-        current = false;
+        turn.current += 1;
       };
     }, [open]);
+
+    // Follow requests and running work while the tab is open.
+    React.useEffect(() => {
+      if (!open || !answer) return;
+      const records = answer.ok ? Object.values(answer.data) : [];
+      const waiting = records.some((record) => record.request && !record.request.reason);
+      if (!waiting && !records.some((record) => ["pending", "running"].includes(record.state))) return;
+      const timer = setInterval(() => {
+        if (!document.hidden) refresh();
+      }, waiting ? REQUEST_REFRESH_MS : REFRESH_MS);
+      return () => clearInterval(timer);
+    }, [open, answer]);
+
+    // Resolves to the failed answer, or to nothing.
+    async function update(id, action) {
+      const mine = ++turn.current;
+      const result = await ask({ operation: "request", id, action });
+      if (mine !== turn.current) return result.ok ? null : result;
+      if (!result.ok) {
+        refresh();
+        return result;
+      }
+      setAnswer((previous) => ({ ...previous, data: { ...previous.data, [id]: result.data.files[0] } }));
+      refreshStatus();
+      return null;
+    }
 
     return h("section", { ref: section, className: "stash-automation-scene" },
       h("h5", null, "Subtitles"),
       !answer ? h(Loading) : !answer.ok ? h(Problem, { result: answer })
         : h("ul", { className: "stash-automation-jobs" }, files.map((file) =>
-          h(FileState, { key: file.id, file, record: answer.data[file.id], enabled: answer.enabled }))));
+          h(FileState, { key: file.id, file, record: answer.data[file.id], enabled: answer.enabled, update }))));
   }
 
   // Register each part on its own, so that a change in Stash can only break that part.

@@ -6,6 +6,7 @@
 !directory_cleanup.py
 !directory_reports.py
 !healthcheck.py
+!stash_tasks.py
 !status_api.py
 !subgen_client.py
 !subtitle_files.py
@@ -14,6 +15,7 @@
 !subtitle_moves.py
 !subtitle_queue.py
 !subtitle_regenerate.py
+!subtitle_requests.py
 !subtitle_requeue.py
 !subtitle_speech.py
 !subtitle_status.py

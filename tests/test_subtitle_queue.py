@@ -192,6 +192,24 @@ class SubtitleQueueTests(unittest.TestCase):
         job = self.claim()
         self.assertEqual((job.file_id, job.attempts), ('video', 1))
 
+    def test_a_removed_caption_stays_removed_when_only_the_path_changes(self):
+        def job():
+            return self.db.execute('SELECT path, status, skip_reason FROM subtitle_jobs').fetchone()
+
+        def skip(reason):
+            with self.db:
+                self.db.execute("UPDATE subtitle_jobs SET status='skipped', skip_reason=?", (reason,))
+
+        self.discover(self.video('1', 1))
+        skip('caption_removed')
+        self.discover(self.video('1', 1, path=str(self.root / 'renamed.mkv')))
+        self.assertEqual(job(), (str(self.root / 'renamed.mkv'), 'skipped', 'caption_removed'))
+        self.discover(self.video('1', 1, path=str(self.root / 'renamed.mkv'), size=200))
+        self.assertEqual(job()[1:], ('pending', None))
+        skip('little_speech')
+        self.discover(self.video('1', 1, path=str(self.root / 'again.mkv'), size=200))
+        self.assertEqual(job()[1:], ('pending', None))
+
     def test_unlisted_and_out_of_scope_paths_are_unclaimable(self):
         video = self.video('gone', 9)
         self.discover(video, backfill=True)

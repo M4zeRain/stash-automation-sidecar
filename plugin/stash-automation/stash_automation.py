@@ -18,6 +18,7 @@ DEFAULT_ADDRESS = 'http://stash-automation:9998'
 API_VERSION = 1
 PAGE = 50
 MAX_FILES = 20
+ACTIONS = ('remove', 'regenerate', 'restore', 'cancel')
 TIMEOUT = 10
 CONFIGURATION = 'query($ids: [ID!]) { configuration { general { apiKey } plugins(include: $ids) } }'
 
@@ -34,20 +35,25 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_path(args):
-    """Build the sidecar path here, so that the browser cannot choose one."""
+def valid_id(value):
+    return isinstance(value, str) and value.isascii() and value.isdigit()
+
+
+def build_request(args):
+    """Return a path and a body, or None for no body. The browser cannot choose the path."""
     operation = args.get('operation')
     if operation == 'status':
-        return '/v1/status'
+        return '/v1/status', None
     if operation == 'jobs':
         state, offset = args.get('state'), args.get('offset', 0)
         if isinstance(state, str) and state.replace('_', '').isalpha() and type(offset) is int and offset >= 0:
-            return '/v1/jobs?' + urlencode({'state': state, 'limit': PAGE, 'offset': offset})
+            return '/v1/jobs?' + urlencode({'state': state, 'limit': PAGE, 'offset': offset}), None
     if operation == 'files':
         ids = args.get('ids')
-        if isinstance(ids, list) and 0 < len(ids) <= MAX_FILES and all(
-                isinstance(value, str) and value.isascii() and value.isdigit() for value in ids):
-            return '/v1/files?' + urlencode([('id', value) for value in ids])
+        if isinstance(ids, list) and 0 < len(ids) <= MAX_FILES and all(map(valid_id, ids)):
+            return '/v1/files?' + urlencode([('id', value) for value in ids]), None
+    if operation == 'request' and valid_id(args.get('id')) and args.get('action') in ACTIONS:
+        return '/v1/requests', {'file_id': args['id'], 'action': args['action']}
     raise Problem('bad_request')
 
 
@@ -86,7 +92,7 @@ def error_code(error):
         return ''
 
 
-def ask_sidecar(address, path, key):
+def ask_sidecar(address, path, body, key):
     try:
         url = urlsplit(address)
         valid = url.scheme in ('http', 'https') and url.hostname
@@ -95,14 +101,19 @@ def ask_sidecar(address, path, key):
     if not valid:
         raise Problem('unreachable', f'{address} is not a valid address')
     opener = build_opener(ProxyHandler({}), NoRedirect())
+    data, headers = None, {'ApiKey': key}
+    if body is not None:
+        data, headers['Content-Type'] = json.dumps(body).encode(), 'application/json'
     try:
-        with opener.open(Request(address + path, headers={'ApiKey': key}), timeout=TIMEOUT) as response:
+        with opener.open(Request(address + path, data, headers), timeout=TIMEOUT) as response:
             answer = response.read()
     except HTTPError as error:
         code = error_code(error)
         if error.code == 401 or code == 'no_api_key':
             raise Problem('rejected', code) from None
-        if error.code == 404:
+        if error.code == 409 and code:
+            raise Problem('refused', code) from None
+        if error.code in (404, 405):
             raise Problem('mismatch', 'The sidecar does not know this request') from None
         raise Problem('sidecar_error', f'HTTP {error.code} {code}'.strip()) from None
     except (OSError, HTTPException, ValueError) as error:
@@ -121,9 +132,9 @@ def ask_sidecar(address, path, key):
 def main():
     try:
         request = json.load(sys.stdin)
-        path = request_path(request.get('args') or {})
+        path, body = build_request(request.get('args') or {})
         key, address = stash_settings(request['server_connection'])
-        result = {'ok': True, 'data': ask_sidecar(address, path, key)}
+        result = {'ok': True, 'data': ask_sidecar(address, path, body, key)}
     except Problem as problem:
         result = {'ok': False, 'error': problem.code, 'detail': problem.detail}
     print(json.dumps({'output': result}))

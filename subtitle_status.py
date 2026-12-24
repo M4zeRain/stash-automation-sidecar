@@ -2,8 +2,10 @@
 
 from datetime import datetime, timezone
 from pathlib import Path
+import time
 
 import subtitle_files
+import subtitle_requests
 
 
 STATES = ('pending', 'running', 'failed', 'skipped', 'finished', 'not_scheduled')
@@ -115,7 +117,8 @@ def captions(db, media, path):
                    state=caption_state(media, Path(path), output))
 
 
-def files(db, media, file_ids):
+def files(db, media, file_ids, *, manage=False, policy=None):
+    """Describe each file. With manage, include its request and the actions that are possible now."""
     ready = current_schema(db)
     records = []
     for file_id in file_ids:
@@ -125,5 +128,9 @@ def files(db, media, file_ids):
             records.append(dict(file_id=file_id, state='not_monitored'))
             continue
         saved = db.execute('SELECT 1 FROM subtitle_saved WHERE file_id=? LIMIT 1', (file_id,)).fetchone()
-        records.append(dict(job_record(row, caption_dates(db, [row[1]])), captions=list(captions(db, media, row[1])), saved_copy=saved is not None))
+        request = subtitle_requests.current(db, file_id, time.time()) if manage else None
+        waiting = request is not None and request['reason'] is None
+        actions = subtitle_requests.available(db, media, policy, file_id) if manage and not waiting else []
+        records.append(dict(job_record(row, caption_dates(db, [row[1]])), captions=list(captions(db, media, row[1])),
+                            saved_copy=saved is not None, actions=actions, request=request))
     return records

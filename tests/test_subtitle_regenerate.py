@@ -24,7 +24,9 @@ OLD = b'1\n00:00:00,100 --> 00:00:01,000\nThe old caption.\n'
 NEW = b'1\n00:00:00,100 --> 00:00:01,000\nThe new caption.\n'
 
 
-class RegenerateTests(unittest.TestCase):
+class CaptionFixture(unittest.TestCase):
+    """A queue with published captions, shared with the request tests."""
+
     def setUp(self):
         self.temp = Path(self.enterContext(TemporaryDirectory()))
         self.root = self.temp / 'media'
@@ -99,6 +101,8 @@ class RegenerateTests(unittest.TestCase):
         with self.db:
             self.db.execute("UPDATE subtitle_jobs SET status='finished', language='en' WHERE file_id='1'")
 
+
+class RegenerateTests(CaptionFixture):
     def test_preview_changes_nothing_and_hides_paths(self):
         self.add_finished()
         output = self.regenerate()

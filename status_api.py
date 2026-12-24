@@ -1,6 +1,6 @@
-"""Optional read-only HTTP API for the Stash plugin.
+"""Optional HTTP API for the Stash plugin.
 
-It runs beside the sidecar's own work. A problem here is logged and never stops that work.
+It reports the queue and stores requests, which the subtitle worker carries out. It runs beside the sidecar's own work. A problem here is logged and never stops that work.
 """
 
 from contextlib import closing
@@ -17,6 +17,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import healthcheck
+import subtitle_requests
 import subtitle_status
 
 
@@ -24,6 +25,7 @@ API_VERSION = 1
 KEY_PATH = Path('/run/secrets/stash_api_key')
 MAX_JOBS = 100
 MAX_FILES = 20
+MAX_BODY = 1024
 MAX_CONNECTIONS = 8
 REQUEST_SECONDS = 10
 log = logging.getLogger('stash-automation.api')
@@ -34,6 +36,10 @@ class RequestError(Exception):
         super().__init__(code)
         self.status = status
         self.code = code
+
+
+def valid_id(value):
+    return isinstance(value, str) and value.isascii() and value.isdigit()
 
 
 def read_only(db_path):
@@ -49,8 +55,14 @@ def whole_number(query, name, default, low, high):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.respond(self.answer)
+
+    def do_POST(self):
+        self.respond(self.store_request)
+
+    def respond(self, action):
         try:
-            status, body = 200, self.answer()
+            status, body = 200, action()
         except RequestError as error:
             status, body = error.status, {'error': error.code}
         except (OSError, sqlite3.Error):
@@ -62,16 +74,48 @@ class Handler(BaseHTTPRequestHandler):
         self.authorize()
         url = urlsplit(self.path)
         route = {'/v1/status': self.get_status, '/v1/jobs': self.get_jobs, '/v1/files': self.get_files}.get(url.path)
+        if url.path == '/v1/requests':
+            raise RequestError(405, 'method_not_allowed')
         if route is None:
             raise RequestError(404, 'not_found')
         with read_only(self.server.db_path) as db:
             db.execute('BEGIN')  # Answer from one moment in the queue.
             return dict(route(db, parse_qs(url.query)), enabled=self.server.info['subtitles_enabled'])
 
+    def read_body(self):
+        length = self.headers.get('Content-Length', '')
+        if not (length.isascii() and length.isdigit() and len(length) <= 10):
+            return None
+        body = self.rfile.read(min(int(length), MAX_BODY))
+        return body if int(length) <= MAX_BODY else None
+
+    def store_request(self):
+        # Read the body first. Closing the connection before that could lose the answer.
+        body = self.read_body()
+        self.authorize()
+        if self.path != '/v1/requests':
+            raise RequestError(405, 'method_not_allowed')
+        try:
+            request = json.loads(body or b'')
+            file_id, action = request['file_id'], request['action']
+        except (ValueError, TypeError, KeyError):
+            raise RequestError(400, 'bad_request') from None
+        if not valid_id(file_id) or action not in (*subtitle_requests.ACTIONS, 'cancel'):
+            raise RequestError(400, 'bad_request')
+        info = self.server.info
+        if not info['manage']:
+            raise RequestError(409, 'changes_off')
+        with closing(sqlite3.connect(self.server.db_path, timeout=5)) as db:
+            problem = subtitle_requests.add(db, self.server.media, info['caption_policy'], file_id, action,
+                                            now=time.time())
+            if problem:
+                raise RequestError(409, problem)
+            return dict(self.describe_files(db, [file_id]), enabled=info['subtitles_enabled'])
+
     def refuse(self):
         self.reply(405, {'error': 'method_not_allowed'})
 
-    do_POST = do_PUT = do_PATCH = do_DELETE = refuse
+    do_PUT = do_PATCH = do_DELETE = refuse
 
     def authorize(self):
         try:
@@ -98,9 +142,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_files(self, db, query):
         file_ids = list(dict.fromkeys(query.get('id', [])))
-        if not 0 < len(file_ids) <= MAX_FILES or not all(value.isascii() and value.isdigit() for value in file_ids):
+        if not 0 < len(file_ids) <= MAX_FILES or not all(map(valid_id, file_ids)):
             raise RequestError(400, 'bad_request')
-        return dict(files=subtitle_status.files(db, self.server.media, file_ids))
+        return self.describe_files(db, file_ids)
+
+    def describe_files(self, db, file_ids):
+        info = self.server.info
+        return dict(files=subtitle_status.files(db, self.server.media, file_ids,
+                                                manage=info['manage'], policy=info['caption_policy']))
 
     def reply(self, status, body):
         payload = json.dumps(body).encode()

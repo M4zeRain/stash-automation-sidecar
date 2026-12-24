@@ -19,7 +19,7 @@ import subtitle_queue
 
 
 KEY = 'fixture-key'
-INFO = dict(version='4.8', mode='apply', subtitles_enabled=True)
+INFO = dict(version='4.9', mode='apply', subtitles_enabled=True, manage=True, caption_policy=None)
 
 
 class StatusApiTests(unittest.TestCase):
@@ -43,9 +43,9 @@ class StatusApiTests(unittest.TestCase):
                 VALUES ('7', '/media/fixture.mkv', 1, 'fixture', 16, 0, 'skipped', 'little_speech')
             ''')
 
-    def request(self, path, *, key=KEY, method='GET'):
+    def request(self, path, *, key=KEY, method='GET', body=None):
         with closing(http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)) as connection:
-            connection.request(method, path, headers={'ApiKey': key} if key is not None else {})
+            connection.request(method, path, body, headers={'ApiKey': key} if key is not None else {})
             response = connection.getresponse()
             return response.status, json.loads(response.read())
 
@@ -64,13 +64,68 @@ class StatusApiTests(unittest.TestCase):
     def test_status_jobs_and_files(self):
         status, body = self.request('/v1/status')
         self.assertEqual((status, body['api'], body['version'], body['mode'], body['health']),
-                         (200, 1, '4.8', 'apply', None))
+                         (200, 1, '4.9', 'apply', None))
         self.assertTrue(body['enabled'])
         self.assertEqual(body['subtitles']['counts']['skipped'], 1)
         status, body = self.request('/v1/jobs?state=skipped')
         self.assertEqual((status, body['total'], body['jobs'][0]['file_id']), (200, 1, '7'))
         status, body = self.request('/v1/files?id=7&id=8')
         self.assertEqual((status, [record['state'] for record in body['files']]), (200, ['skipped', 'not_monitored']))
+
+    def post(self, body, **options):
+        body = body if isinstance(body, bytes) else json.dumps(body).encode()
+        return self.request('/v1/requests', method='POST', body=body, **options)
+
+    def requests(self):
+        with closing(sqlite3.connect(self.db_path)) as db:
+            return db.execute('SELECT file_id, action FROM subtitle_requests').fetchall()
+
+    def add_finished(self):
+        (self.temp / '.ready').touch()
+        video = self.temp / 'fixture.mkv'
+        video.write_bytes(b'disposable media')
+        media = subtitle_files.Media((self.temp,), self.temp / '.ready')
+        with closing(sqlite3.connect(self.db_path)) as db:
+            with media.directory(self.temp) as fd:
+                output = subtitle_files.stage(db, media, fd, video, subtitle_files.signature(fd, video.name), b'caption')
+            subtitle_files.publish(db, media, output)
+            with db:
+                db.execute("UPDATE subtitle_jobs SET path=?, status='finished', skip_reason=NULL", (str(video),))
+
+    def test_a_request_is_stored_and_can_be_cancelled(self):
+        self.add_finished()
+        self.assertEqual(self.request('/v1/files?id=7')[1]['files'][0]['actions'], ['remove', 'regenerate'])
+        status, body = self.post({'file_id': '7', 'action': 'remove'})
+        self.assertEqual((status, body['enabled'], body['files'][0]['request']['action']), (200, True, 'remove'))
+        self.assertEqual(self.requests(), [('7', 'remove')])
+        status, body = self.post({'file_id': '7', 'action': 'cancel'})
+        self.assertEqual((status, body['files'][0]['request']), (200, None))
+        self.assertEqual(self.requests(), [])
+        self.assertTrue((self.temp / 'fixture.en.srt').exists() or (self.temp / 'fixture.srt').exists())
+
+    def test_requests_that_cannot_be_stored(self):
+        self.add_finished()
+        valid = {'file_id': '7', 'action': 'remove'}
+        self.assertEqual(self.post(valid, key='wrong'), (401, {'error': 'unauthorized'}))
+        self.assertEqual(self.post({'file_id': '7', 'action': 'restore'}), (409, {'error': 'no_saved_caption'}))
+        for body in (b'', b'{', b'\xff', [], None, 'remove', {'file_id': 7, 'action': 'remove'},
+                     {'file_id': 'x', 'action': 'remove'}, {'file_id': '7', 'action': 'delete'},
+                     {'file_id': '7', 'action': ['remove']}, {**valid, 'more': 'x' * 2000}):
+            with self.subTest(body=body):
+                self.assertEqual(self.post(body), (400, {'error': 'bad_request'}))
+        self.assertEqual(self.request('/v1/files', method='POST', body=b'{}'), (405, {'error': 'method_not_allowed'}))
+        self.assertEqual(self.request('/v1/requests'), (405, {'error': 'method_not_allowed'}))
+        with patch.dict(self.server.info, manage=False):
+            self.assertEqual(self.post(valid), (409, {'error': 'changes_off'}))
+            self.assertEqual(self.request('/v1/files?id=7')[1]['files'][0]['actions'], [])
+        self.assertEqual(self.requests(), [])
+
+    def test_a_length_the_body_does_not_have(self):
+        for length in ('x', '-1', '²'):
+            with self.subTest(length), socket.create_connection(('127.0.0.1', self.server.server_port), timeout=5) as client:
+                client.sendall(f'POST /v1/requests HTTP/1.0\r\nApiKey: {KEY}\r\nContent-Length: {length}\r\n\r\n'
+                               .encode('latin-1', 'replace'))
+                self.assertIn(b' 400 ', client.recv(1024))
 
     def test_bad_requests_are_rejected(self):
         many = '&'.join(f'id={number}' for number in range(21))
@@ -182,7 +237,8 @@ class StatusApiTests(unittest.TestCase):
                 automation.main()
                 stable.assert_called_once()
                 self.assertEqual(start.call_args.args[3],
-                                 dict(version=automation.VERSION, mode='dry-run', subtitles_enabled=False))
+                                 dict(version=automation.VERSION, mode='dry-run', subtitles_enabled=False,
+                                  manage=False, caption_policy=None))
                 close.assert_called_once_with(server)
 
 

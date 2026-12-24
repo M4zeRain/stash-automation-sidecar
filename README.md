@@ -50,7 +50,7 @@ scan and identification queue. Maintenance and subtitles are opt-in.
 
 - [Configuration and media safety](docs/configuration.md)
 - [Subtitle setup, backfill, and cleanup](docs/subtitles.md)
-- [Stash plugin for status and the subtitle queue](docs/plugin.md)
+- [Stash plugin for status, the subtitle queue, and scene subtitles](docs/plugin.md)
 - [Maintenance, health checks, and troubleshooting](docs/operations.md)
 
 ## Alternatives
