@@ -623,6 +623,38 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.job(), ('pending', 0, None))
         self.subgen.detect.assert_not_called()
 
+    def test_missing_videos_do_not_take_every_turn(self):
+        self.synthetic_video()
+        gone = [self.folder / f'gone-{number}.mkv' for number in range(4)]
+        gone.append(self.root / 'gone-folder' / 'gone.mkv')
+        for path in gone:
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'fixture video')
+        self.discover(self.video, *gone)
+        self.db.execute("UPDATE subtitle_jobs SET imported_at=imported_at+1 WHERE file_id != '1'")
+        self.db.commit()
+        for path in gone:
+            path.unlink()
+        gone[-1].parent.rmdir()
+
+        start = time.time()
+        for turn in range(len(gone) + 1):
+            with patch.object(subtitle_worker.time, 'time', return_value=start + 15 * turn):
+                self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertEqual(self.db.execute("SELECT DISTINCT status, attempts FROM subtitle_jobs WHERE file_id != '1'").fetchall(),
+                         [('pending', 0)])
+
+    def test_missing_video_is_checked_at_once_after_stash_finds_it(self):
+        self.synthetic_video()
+        moved = self.folder / 'renamed.mkv'
+        self.video.rename(moved)
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'pending')
+        self.discover(moved)
+        self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+
     def test_video_replaced_during_inference_does_not_get_old_captions(self):
         self.synthetic_video()
 
