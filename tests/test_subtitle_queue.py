@@ -36,9 +36,9 @@ class SubtitleQueueTests(unittest.TestCase):
             'size': size,
         }
 
-    def discover(self, *videos, now=BASELINE, backfill=False):
+    def discover(self, *videos, now=BASELINE, backfill=False, **options):
         scenes = [{'files': [video]} for video in videos]
-        subtitle_queue.discover(self.db, scenes, (self.root,), now=now, backfill=backfill)
+        subtitle_queue.discover(self.db, scenes, (self.root,), now=now, backfill=backfill, **options)
 
     def claim(self, now=BASELINE):
         return subtitle_queue.claim(self.db, now=now, lease_seconds=60)
@@ -191,6 +191,59 @@ class SubtitleQueueTests(unittest.TestCase):
         self.discover(changed, backfill=True)
         job = self.claim()
         self.assertEqual((job.file_id, job.attempts), ('video', 1))
+
+    def test_a_removed_caption_stays_removed_when_only_the_path_changes(self):
+        def job():
+            return self.db.execute('SELECT path, status, skip_reason FROM subtitle_jobs').fetchone()
+
+        def skip(reason):
+            with self.db:
+                self.db.execute("UPDATE subtitle_jobs SET status='skipped', skip_reason=?", (reason,))
+
+        self.discover(self.video('1', 1))
+        skip('caption_removed')
+        self.discover(self.video('1', 1, path=str(self.root / 'renamed.mkv')))
+        self.assertEqual(job(), (str(self.root / 'renamed.mkv'), 'skipped', 'caption_removed'))
+        self.discover(self.video('1', 1, path=str(self.root / 'renamed.mkv'), size=200))
+        self.assertEqual(job()[1:], ('pending', None))
+        skip('little_speech')
+        self.discover(self.video('1', 1, path=str(self.root / 'again.mkv'), size=200))
+        self.assertEqual(job()[1:], ('pending', None))
+
+    def test_a_finished_video_stays_finished_when_its_caption_followed_a_rename(self):
+        def job():
+            return self.db.execute('SELECT path, status FROM subtitle_jobs').fetchone()
+
+        def follow(path):
+            with self.db:
+                self.db.execute("UPDATE subtitle_jobs SET status='finished'")
+                self.db.execute('DELETE FROM subtitle_outputs')
+                self.db.execute("""
+                    INSERT INTO subtitle_outputs(caption_path, video_path, signature, staging_name, device, inode,
+                                                 mtime, digest, published)
+                    VALUES ('caption', ?, '', '', '', '', '', '', 1)
+                """, (str(path),))
+
+        second, third = self.root / 'renamed.mkv', self.root / 'again.mkv'
+        self.discover(self.video('1', 1))
+        follow(second)
+        self.discover(self.video('1', 1, path=second))
+        self.assertEqual(job(), (str(second), 'finished'))
+        # With several languages, one from elsewhere can have been left behind.
+        follow(third)
+        self.discover(self.video('1', 1, path=third), several_languages=True)
+        self.assertEqual(job(), (str(third), 'finished'))  # Nothing would check it while backfill is off.
+        follow(second)
+        self.discover(self.video('1', 1, path=second), several_languages=True, backfill=True)
+        self.assertEqual(job(), (str(second), 'pending'))
+        follow(second)
+        self.discover(self.video('1', 1, path=second))
+        follow(second)
+        self.discover(self.video('1', 1, path=third))
+        self.assertEqual(job(), (str(third), 'pending'))
+        follow(second)
+        self.discover(self.video('1', 1, path=second, size=200))
+        self.assertEqual(job(), (str(second), 'pending'))
 
     def test_unlisted_and_out_of_scope_paths_are_unclaimable(self):
         video = self.video('gone', 9)

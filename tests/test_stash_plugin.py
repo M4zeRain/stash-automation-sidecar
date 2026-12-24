@@ -75,6 +75,15 @@ class StashPluginTests(unittest.TestCase):
         self.assertEqual(self.stash.requests[0][0], '/graphql')
         self.assertEqual(self.stash.requests[0][1]['Cookie'], 'session=fixture-session')
 
+    def test_a_change_is_posted_as_json(self):
+        self.run_plugin(operation='request', id='7', action='remove')
+        (path, headers, body), = self.sidecar.requests
+        self.assertEqual((path, headers['Content-Type'], json.loads(body)),
+                         ('/v1/requests', 'application/json', {'file_id': '7', 'action': 'remove'}))
+        self.sidecar.answer = (409, {}, {'error': 'caption_edited_or_missing'})
+        self.assertEqual(self.run_plugin(operation='request', id='7', action='remove'),
+                         {'ok': False, 'error': 'refused', 'detail': 'caption_edited_or_missing'})
+
     def test_problems_have_their_own_code(self):
         for answer, code in (
             ((401, {}, {'error': 'unauthorized'}), 'rejected'),
@@ -123,7 +132,9 @@ class StashPluginTests(unittest.TestCase):
         for args in ({}, dict(operation='delete'), dict(operation='jobs'), dict(operation='jobs', state='a&b=c'),
                      dict(operation='jobs', state='failed', offset=-1), dict(operation='jobs', state='failed', offset='x'),
                      dict(operation='files'), dict(operation='files', ids='7'), dict(operation='files', ids=['../status']),
-                     dict(operation='files', ids=[str(number) for number in range(21)])):
+                     dict(operation='files', ids=[str(number) for number in range(21)]),
+                     dict(operation='request', id='7'), dict(operation='request', id=7, action='remove'),
+                     dict(operation='request', id='7', action='delete'), dict(operation='request', id='7', action=['remove'])):
             with self.subTest(args):
                 self.assertEqual(self.run_plugin(**args)['error'], 'bad_request')
         self.assertFalse(self.sidecar.requests)

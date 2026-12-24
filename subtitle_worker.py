@@ -18,6 +18,7 @@ import subtitle_files
 import subtitle_language
 import subtitle_moves
 import subtitle_queue
+import subtitle_requests
 import subtitle_speech
 from subtitle_tracks import CaptionPolicy, embedded_tracks, language_code, switch
 
@@ -130,6 +131,8 @@ class Worker:
             if recovered:
                 log.info('Recovered %d abandoned subtitle claims', recovered)
         now = time.time()
+        if subtitle_requests.run(self.db, self.media, self.config.caption_policy, now=now, moves=self.moves):
+            self.publish_staged()
         hold = self.db.execute("SELECT value FROM settings WHERE key='subtitle_subgen_hold_until'").fetchone()
         if self.config.caption_policy is None and hold and float(hold[0]) > now:
             return
@@ -380,7 +383,7 @@ class Worker:
         if self.moves is not None:
             subtitle_moves.follow(self.db, self.media, self.moves, on_caption_removed=self.on_caption_removed)
 
-    def maintain_outputs(self):
+    def publish_staged(self):
         rows = self.db.execute(f'''
             SELECT {subtitle_files.OUTPUT_FIELDS} FROM subtitle_outputs WHERE published=0 LIMIT 20
         ''').fetchall()
@@ -395,6 +398,9 @@ class Worker:
                                         (output.caption_path,))
             except OSError as exc:
                 log.warning('Could not recover staged subtitle: %s', exc)
+
+    def maintain_outputs(self):
+        self.publish_staged()
         if self.config.cleanup_mode == 'off':
             return
         remove_directory = self.config.cleanup_mode == 'srt-and-directory'

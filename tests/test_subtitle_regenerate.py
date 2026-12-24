@@ -24,7 +24,9 @@ OLD = b'1\n00:00:00,100 --> 00:00:01,000\nThe old caption.\n'
 NEW = b'1\n00:00:00,100 --> 00:00:01,000\nThe new caption.\n'
 
 
-class RegenerateTests(unittest.TestCase):
+class CaptionFixture(unittest.TestCase):
+    """A queue with published captions, shared with the request tests."""
+
     def setUp(self):
         self.temp = Path(self.enterContext(TemporaryDirectory()))
         self.root = self.temp / 'media'
@@ -99,6 +101,8 @@ class RegenerateTests(unittest.TestCase):
         with self.db:
             self.db.execute("UPDATE subtitle_jobs SET status='finished', language='en' WHERE file_id='1'")
 
+
+class RegenerateTests(CaptionFixture):
     def test_preview_changes_nothing_and_hides_paths(self):
         self.add_finished()
         output = self.regenerate()
@@ -153,6 +157,28 @@ class RegenerateTests(unittest.TestCase):
         self.assertEqual({path.name: path.read_bytes() for path in self.root.iterdir()}, before)
         self.assertEqual(self.job(), job)
         self.assertFalse(self.backups())
+
+    def test_apply_stops_if_work_resumes_during_the_command(self):
+        self.add_finished()
+        original = subtitle_regenerate.save
+
+        def save(db, *args):
+            original(db, *args)
+            subtitle_queue.set_pause(db, 'none')
+
+        with patch.object(subtitle_regenerate, 'save', save), self.assertRaisesRegex(SystemExit, 'Pause all'):
+            self.regenerate('--apply')
+        self.assertEqual((self.caption().read_bytes(), self.job()[0]), (OLD, 'finished'))
+
+    def test_apply_works_on_the_queue_of_an_older_release(self):
+        """The sidecar adds new tables only while subtitles are on."""
+        for command, result in ((self.regenerate, 'queued'), (self.restore, 'staged')):
+            with self.subTest(result):
+                if result == 'queued':
+                    self.add_finished()
+                with self.db:
+                    self.db.execute('DROP TABLE subtitle_requests')
+                self.assertIn(f'file_id=1 {result}', command('--apply'))
 
     def test_edited_caption_is_never_touched(self):
         self.add_finished()
@@ -263,7 +289,7 @@ class RegenerateTests(unittest.TestCase):
         self.add_finished()
         self.regenerate('--apply')
         self.replace_caption(NEW)
-        with patch.object(subtitle_files, 'stage', side_effect=OSError('fixture failure')):
+        with patch.object(subtitle_files, 'insert_staged', side_effect=OSError('fixture failure')):
             self.assertIn('file_id=1 media_unavailable', self.restore('--apply'))
         self.assertIn('file_id=1 staged', self.restore('--apply'))
         self.worker.run_once()

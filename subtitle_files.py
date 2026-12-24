@@ -130,10 +130,11 @@ def ambiguous_video_stem(fd, video):
     )
 
 
-def caption_blocked(fd, video, caption, language, *, ignore=None):
+def caption_blocked(fd, video, caption, language, *, ignore=None, shared_name=False):
+    """With shared_name, a similarly named video beside this one does not matter."""
     if language is None:
         return existing_caption(fd, video, ignore=ignore)
-    if sidecar_language(video, caption.name) != language or ambiguous_video_stem(fd, video):
+    if sidecar_language(video, caption.name) != language or (not shared_name and ambiguous_video_stem(fd, video)):
         return True
     return any(name.casefold() == caption.name.casefold() or sidecar_language(video, name) == language
                for name in os.listdir(fd) if name != ignore)
@@ -162,21 +163,33 @@ def same_output(actual, output):
     return stat.S_ISREG(actual.st_mode) and str(actual.st_dev) == output.device and str(actual.st_ino) == output.inode
 
 
-def stage(db, media, fd, video, expected_signature, payload, *, language=None):
+def prepare(media, fd, video, expected_signature, payload, *, language=None, **options):
+    """Describe a caption that can be staged now, or return None. The options are for caption_blocked()."""
     media.check_directory(video.parent, fd)
     target = caption_path(video, language)
-    if signature(fd, video.name) != expected_signature or caption_blocked(fd, video, target, language):
+    if (signature(fd, video.name) != expected_signature
+            or caption_blocked(fd, video, target, language, **options)):
         return None
     staging_name = f'.stash-subtitle-{uuid4().hex}.tmp'
-    output = Output(str(target), str(video), expected_signature, staging_name, '', '', '', sha256(payload).hexdigest(),
-                    language)
+    return Output(str(target), str(video), expected_signature, staging_name, '', '', '', sha256(payload).hexdigest(),
+                  language)
+
+
+def insert_staged(db, output, payload):
+    """Record the caption for publication in the caller's transaction, unless another one is staged there."""
+    return db.execute(f'''
+        INSERT OR REPLACE INTO subtitle_outputs({OUTPUT_FIELDS}, payload)
+        SELECT ?,?,?,?,?,?,?,?,?,?
+        WHERE NOT EXISTS (SELECT 1 FROM subtitle_outputs WHERE caption_path=? AND published=0)
+    ''', (*output, payload, output.caption_path)).rowcount == 1
+
+
+def stage(db, media, fd, video, expected_signature, payload, *, language=None):
+    output = prepare(media, fd, video, expected_signature, payload, language=language)
+    if output is None:
+        return None
     with db:
-        result = db.execute(f'''
-            INSERT OR REPLACE INTO subtitle_outputs({OUTPUT_FIELDS}, payload)
-            SELECT ?,?,?,?,?,?,?,?,?,?
-            WHERE NOT EXISTS (SELECT 1 FROM subtitle_outputs WHERE caption_path=? AND published=0)
-        ''', (*output, payload, output.caption_path))
-    return output if result.rowcount else None
+        return output if insert_staged(db, output, payload) else None
 
 
 def materialize(db, fd, output):
@@ -215,15 +228,19 @@ def publish(db, media, output):
     caption = Path(output.caption_path)
     with media.directory(video.parent) as fd:
         published = owned(fd, caption.name, output)
-        if (not published and signature(fd, video.name) == output.signature
-                and not caption_blocked(fd, video, caption, output.caption_language)):
+
+        def possible():
+            # Whether a similar video name matters was decided before staging.
+            return (signature(fd, video.name) == output.signature
+                    and not caption_blocked(fd, video, caption, output.caption_language, shared_name=True))
+
+        if not published and possible():
             media.check_directory(video.parent, fd)
             if not owned(fd, output.staging_name, output):
                 output = materialize(db, fd, output)
             media.check_directory(video.parent, fd)
             try:
-                if (signature(fd, video.name) == output.signature
-                        and not caption_blocked(fd, video, caption, output.caption_language)):
+                if possible():
                     os.link(output.staging_name, caption.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError:
                 pass

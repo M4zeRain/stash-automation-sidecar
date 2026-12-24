@@ -22,13 +22,14 @@ from watchdog.observers import Observer
 import directory_cleanup
 import directory_reports
 import healthcheck
+from stash_tasks import queue
 import status_api
 import subtitle_queue
 import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.8'
+VERSION = '4.9'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -89,6 +90,7 @@ EMPTY_DIRECTORY_CLEANUP = os.getenv('AUTOMATION_EMPTY_DIRECTORY_CLEANUP', '0') =
 DIRECTORY_REPORTS_ENABLED = os.getenv('AUTOMATION_DIRECTORY_REPORTS', '0') == '1'
 SUBTITLES_ENABLED = os.getenv('AUTOMATION_SUBTITLES', '0') == '1'
 SUBTITLE_BACKFILL = os.getenv('AUTOMATION_SUBTITLE_BACKFILL', '0') == '1'
+SUBTITLE_EXTRACTION = os.getenv('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED', '0').strip().lower() in ('1', 'true')
 ROOTS = parse_media_roots(os.getenv('AUTOMATION_MEDIA_ROOTS', '/media/library'))
 MEDIA_SENTINEL = Path(os.getenv('AUTOMATION_MEDIA_SENTINEL', str(ROOTS[0] / '.stash-automation-volume-ok')))
 LOCAL_TZ = ZoneInfo(os.getenv('AUTOMATION_TZ', 'UTC'))
@@ -209,24 +211,6 @@ def all_scenes(query=SCENES):
         page += 1
 
 
-def queue(db, kind, target, *, commit=True):
-    """Coalesce work; re-arm completed tasks, never overwrite an active job."""
-    now = time.time()
-    row = db.execute('SELECT id,status FROM tasks WHERE kind=? AND target=?', (kind, target)).fetchone()
-    if row is None:
-        db.execute('INSERT INTO tasks(kind,target,status,updated_at) VALUES(?,?,?,?)', (kind, target, 'pending', now))
-    elif row[1] in ('finished', 'failed', 'cancelled', 'held'):
-        db.execute("UPDATE tasks SET status='pending',job_id=NULL,updated_at=?,attempts=0,dirty=0 WHERE id=?", (now, row[0]))
-    elif row[1] == 'pending' and kind != 'caption_scan':
-        db.execute('UPDATE tasks SET updated_at=? WHERE id=?', (now, row[0]))
-    elif row[1] in ('running', 'unknown') and kind in ('scan', 'caption_scan'):
-        # A file changed after the scan was submitted: don't lose the follow-up scan.
-        db.execute('UPDATE tasks SET dirty=1 WHERE id=?', (row[0],))
-    # An active job is never submitted twice.
-    if commit:
-        db.commit()
-
-
 def queue_caption_scans(db):
     if not (SUBTITLES_ENABLED and APPLY and subtitle_files.Media(ROOTS, MEDIA_SENTINEL).available()):
         return
@@ -286,7 +270,8 @@ def reconcile(db):
 
     if subtitle_discovery:
         try:
-            subtitle_queue.discover(db, scenes, ROOTS, now=time.time(), backfill=SUBTITLE_BACKFILL)
+            subtitle_queue.discover(db, scenes, ROOTS, now=time.time(), backfill=SUBTITLE_BACKFILL,
+                                    several_languages=SUBTITLE_EXTRACTION)
         except Exception:
             log.exception('Subtitle discovery failed; Stash jobs can still proceed')
 
@@ -642,6 +627,8 @@ def advance(db):
             return
         except OSError:
             return
+        with db:  # A change during the submission sets it again.
+            db.execute('UPDATE tasks SET dirty=0 WHERE id=?', (rowid,))
         try:
             jobid = gql(SCAN, {'input': {'paths': [target], **CAPTION_SCAN_OPTIONS}})['metadataScan']
         except (RuntimeError, ValueError, requests.RequestException) as exc:
@@ -745,12 +732,14 @@ def main():
         log.info('Watching %s', root)
     observer.start()
     worker = None
+    caption_policy = None
     if SUBTITLES_ENABLED and APPLY:
         try:
             config = subtitle_worker.Config.from_env()
         except ValueError:
             log.exception('Invalid subtitle worker configuration; Stash jobs can still proceed')
         else:
+            caption_policy = config.caption_policy
             media = subtitle_files.Media(ROOTS, MEDIA_SENTINEL)
             on_caption_removed = reports.note_owned_caption_removal if empty_directory_grace is not None else None
             worker = threading.Thread(target=subtitle_worker.run, args=(DB_PATH, media, config, stop),
@@ -760,7 +749,8 @@ def main():
             worker.start()
     api = status_api.start(
         os.getenv('AUTOMATION_API_PORT', ''), DB_PATH, subtitle_files.Media(ROOTS, MEDIA_SENTINEL),
-        dict(version=VERSION, mode='apply' if APPLY else 'dry-run', subtitles_enabled=SUBTITLES_ENABLED),
+        dict(version=VERSION, mode='apply' if APPLY else 'dry-run', subtitles_enabled=SUBTITLES_ENABLED,
+             manage=worker is not None, caption_policy=caption_policy),
     )
     last = 0
     try:

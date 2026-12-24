@@ -130,3 +130,29 @@
 .stash-automation-scene {
   margin-top: 1rem;
 }
+
+.stash-automation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.stash-automation-confirm p {
+  margin: 0.5rem 0 0;
+}
+
+.stash-automation-waiting {
+  color: #ffb366;
+}
+
+.stash-automation-confirm:focus,
+.stash-automation-result:focus {
+  outline: none;
+}
+
+@media (pointer: coarse) {
+  .stash-automation-actions .btn {
+    min-height: 2.5rem;
+  }
+}

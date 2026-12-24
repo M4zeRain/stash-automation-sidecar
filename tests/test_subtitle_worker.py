@@ -827,6 +827,28 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(self.db.execute('SELECT job_id, attempts FROM tasks').fetchone(), ('second-scan', 2))
         self.subgen.english.assert_not_called()
 
+    def test_a_caption_scan_queued_during_a_submission_is_not_lost(self):
+        """The worker can remove a caption while the main loop submits a scan of its folder."""
+        folder = str(self.folder)
+        automation.queue(self.db, 'caption_scan', folder)
+
+        def submit(query, *variables):
+            if query == automation.JOBS:
+                return {'jobQueue': []}
+            if query == automation.JOB:
+                return {'findJob': {'status': 'FINISHED'}}
+            submitted.append(folder)
+            if len(submitted) == 1:
+                automation.queue(self.db, 'caption_scan', folder)
+            return {'metadataScan': str(len(submitted))}
+
+        submitted = []
+        with patch.object(automation, 'gql', side_effect=submit):
+            for _ in range(4):
+                automation.advance(self.db)
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual(self.db.execute('SELECT status, dirty FROM tasks').fetchall(), [('finished', 0)])
+
 
 class SubgenClientTests(unittest.TestCase):
     def test_policy_configuration_and_track_eligibility(self):

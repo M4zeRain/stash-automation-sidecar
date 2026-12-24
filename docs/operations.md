@@ -286,7 +286,7 @@ docker compose exec -T stash-automation python -m subtitle_maintenance resume
 The command backs up the SQLite database, saves the old caption in the state
 database, removes its file, and queues the video. After you resume, the worker
 detects the language again and generates a new caption. The video has no
-generated caption until then. Backfill videos still wait for the configured
+generated caption until then, and Stash scans its folder to drop the old one. Backfill videos still wait for the configured
 interval between requests.
 
 To put the old caption back, pause all work again and use `restore-caption`. It
@@ -331,10 +331,12 @@ Besides the reasons listed for `regenerate`, a video can be refused with:
 | `not_measured` | The audio could not be decoded. |
 
 The job becomes `skipped` with the reason `little_speech` or `caption_removed`,
-and Stash scans the folder to drop the caption. If you later rename the video,
-the sidecar treats it as new. It then skips it again only if it is under the
-cutoff. To make a caption again, use `requeue` with `--file-id`. A video under
-the cutoff is skipped again unless you lower the cutoff first.
+and Stash scans the folder to drop the caption. A video marked
+`caption_removed` keeps that state when you rename it, unless its content changes.
+One marked `little_speech` is measured again. The [Stash plugin](plugin.md) can
+remove, restore, and regenerate the captions of one scene without a pause.
+
+To make a caption again, use `requeue` with `--file-id`. A video under the cutoff is skipped again unless you lower the cutoff first.
 
 ## Troubleshooting
 
