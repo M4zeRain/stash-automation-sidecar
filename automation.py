@@ -1,4 +1,4 @@
-"""Stash automation v4.2: watch, scan, pHash, Identify, and maintenance.
+"""Stash automation v4.3: watch, scan, pHash, Identify, and maintenance.
 
 Maintains the v3.2 SQLite schema and original baseline. Actual Stash writes
 require AUTOMATION_APPLY=1; cleaning needs a separate explicit opt-in.
@@ -715,7 +715,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     db = database()
-    log.info('Version 4.2 mode=%s library_cleanup=%s generated_cleanup=%s maintenance=%s',
+    log.info('Version 4.3 mode=%s library_cleanup=%s generated_cleanup=%s maintenance=%s',
              'APPLY' if APPLY else 'DRY RUN', CLEAN_MODE, GENERATED_CLEAN_MODE,
              'ON' if MAINTENANCE else 'OFF')
     if SUBTITLES_ENABLED:
