@@ -62,5 +62,8 @@ jobs:
       - name: Check the shell scripts
         run: shellcheck scripts/*.sh
 
+      - name: Check the plugin's JavaScript syntax
+        run: node --check plugin/stash-automation/stash-automation.js
+
       - name: Rehearse check, apply, and rollback
         run: bash scripts/test-rollout.sh

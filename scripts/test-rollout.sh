@@ -36,6 +36,9 @@ bash "$work/repo/scripts/package-release-source.sh" HEAD^ "$work/old"
 bash "$work/repo/scripts/package-release-source.sh" HEAD "$work/new"
 old=$(<"$work/old/REVISION")
 new=$(<"$work/new/REVISION")
+for file in stash-automation.yml stash_automation.py stash-automation.js stash-automation.css; do
+  grep -q "  plugin/stash-automation/$file\$" "$work/new/SHA256SUMS"
+done
 bash "$work/old/build-image.sh"
 
 mkdir -p "$work/stack/media"
@@ -96,7 +99,7 @@ cat > "$work/stack/override.yml" <<YAML
 services:
   sidecar:
     image: stash-automation-sidecar:git-${old:0:7}
-    environment: {AUTOMATION_SUBTITLES: "1"}
+    environment: {AUTOMATION_SUBTITLES: "1", AUTOMATION_API_PORT: "9998"}
 YAML
 docker compose --project-name "$project" --project-directory "$work/stack" \
   -f "$work/stack/base.yml" -f "$work/stack/override.yml" up -d --wait
@@ -128,6 +131,26 @@ echo '== apply, then refuse to apply twice'
 rollout apply
 expect "$new"
 refused apply
+
+echo '== another container can read the API with the key'
+docker compose --project-name "$project" exec -T stash python - <<'PY'
+import json
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+address = 'http://sidecar:9998/v1/status'
+status = json.load(urlopen(Request(address, headers={'ApiKey': 'rehearsal'}), timeout=10))
+if status['health'] or not status['subtitles']['initialized']:
+    raise SystemExit(f'Unexpected status: {status}')
+try:
+    urlopen(address, timeout=10)
+except HTTPError as error:
+    if error.code != 401:
+        raise
+else:
+    raise SystemExit('The API answered without a key.')
+PY
+[[ -z "$(docker container port "$project")" ]]
 
 echo '== rollback'
 rollout rollback

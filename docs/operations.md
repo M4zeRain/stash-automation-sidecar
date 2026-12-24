@@ -39,7 +39,7 @@ bash ./release-source/build-image.sh
 ```
 
 The bundle contains the Git source archive, full revision, build scripts,
-and SHA-256 manifest. The build verifies those checksums, checks the
+[Stash plugin](plugin.md), and SHA-256 manifest. The build verifies those checksums, checks the
 revision embedded in the archive and in the built image label, and
 writes the image ID to `IMAGE_ID`. Pass an image tag to `build-image.sh`
 if you need a tag other than the default derived from the commit. The
