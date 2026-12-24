@@ -2,6 +2,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import subtitle_moves
 import subtitle_queue
 import subtitle_regenerate
 import subtitle_requests
@@ -276,14 +277,14 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
     def test_a_request_waits_while_a_renamed_video_is_found_again(self):
         video = self.add_finished()
         self.add('remove')
+        time.sleep(0.02)  # Let the rename change the file's ctime, as it does outside a fast test.
         renamed = video.with_name('renamed.mkv')
         video.rename(renamed)
         self.worker.run_once()
         self.assertEqual(self.record()['request'], dict(action='remove', reason=None, waits_for='media'))
-        self.caption().rename(self.root / 'renamed.en.srt')
+        self.worker.moves = subtitle_moves.MoveLog(0)
+        self.worker.moves.note(str(video), str(renamed))
         with self.db:
-            self.db.execute('UPDATE subtitle_outputs SET video_path=?, caption_path=?',
-                            (str(renamed), str(self.root / 'renamed.en.srt')))
             self.db.execute("UPDATE subtitle_jobs SET path=?, status='pending'", (str(renamed),))
         with self.hold_jobs():
             self.worker.run_once()
