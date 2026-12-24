@@ -6,6 +6,7 @@
 !directory_cleanup.py
 !directory_reports.py
 !healthcheck.py
+!status_api.py
 !subgen_client.py
 !subtitle_files.py
 !subtitle_language.py
