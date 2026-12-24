@@ -52,6 +52,16 @@ scan and identification queue. Maintenance and subtitles are opt-in.
 - [Subtitle setup, backfill, and cleanup](docs/subtitles.md)
 - [Maintenance, health checks, and troubleshooting](docs/operations.md)
 
+## Alternatives
+
+[Watchtower](https://github.com/kmarsh2311/watchtower) is a Stash plugin with
+its own interface for watching folders, reviewing moved files, renaming, and
+filing. It may suit you better if you want to manage your library from within
+Stash. This sidecar runs unattended in its own container and focuses on scan
+and identification queues, scheduled maintenance, and generated subtitles.
+See the [Watchtower forum thread](https://discourse.stashapp.cc/t/watchtower/16357)
+for setup help and discussion.
+
 ## Development
 
 Install the requirements and FFmpeg, then run
