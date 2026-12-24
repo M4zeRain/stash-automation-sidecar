@@ -64,6 +64,7 @@ browser
     -> plugin script (python3, "raw" interface, inside the Stash container)
       -> sidecar HTTP API on the shared Docker network
         -> read-only SQLite connection to the state database
+        -> for the scene section, a read-only check of the caption files
 ```
 
 Stash 0.32 provides `runPluginOperation`, which returns the script's output to
@@ -85,25 +86,38 @@ plugins already use this route.
 
 | Path | Returns |
 | --- | --- |
-| `/v1/status` | API version, sidecar version, dry-run or apply mode, health check result, whether subtitles are enabled, pause scope and state, the file being processed, any Subgen hold, and job counts by status |
-| `/v1/jobs?status=S&limit=N&offset=N` | Listed jobs with one status, newest first, and the total. At most 100 per call |
-| `/v1/files?id=ID&id=ID` | The subtitle state of up to 100 Stash file IDs. Unknown IDs are returned as `not_monitored` |
+| `/v1/status` | API version, sidecar version, dry-run or apply mode, health check result, whether subtitles are enabled, pause scope and state, the file being processed, any Subgen hold, and job counts by state |
+| `/v1/jobs?state=S&limit=N&offset=N` | Listed jobs in one state, newest import first, and the total. At most 100 per call |
+| `/v1/files?id=ID&id=ID` | The job and captions of up to 20 Stash file IDs. Unknown IDs are returned as `not_monitored` |
 
-A job contains the file ID, path, status, new import or backfill, attempts, skip
-reason, last error, detected language, retry time, and the time it was settled.
-A file adds whether it has a caption from the sidecar, whether that caption was
-transcribed or extracted from the video, and whether an earlier copy is saved.
+A job contains the file ID, path, state, new import or backfill, attempts, skip
+reason, last error, detected language, retry time, and when its newest caption
+was written. A file adds a list of its captions from the sidecar, because one
+video can have several, and whether an earlier copy is saved.
 
 The command-line reports and the API share the same queries. The existing
-command-line output does not change.
+command-line output does not change, and neither does the database. Rolling back
+to 4.7 therefore needs no extra step.
 
-### When a job was settled
+### Job states
 
-The queue does not currently record when a job finished. 4.8 adds a nullable
-`settled_at` column, set when a job becomes finished, skipped, or failed, and
-cleared when it is queued again. Jobs settled before the upgrade have no time,
-and the interface then shows no date instead of guessing. Earlier sidecar
-versions must still run against the upgraded database, so that rollback works.
+The states match the queue, with one addition. The queue lists every monitored
+video as pending, even when backfill is off and older videos will never be
+processed. Those are reported as `not_scheduled`, not as waiting. A pause does
+not change a job's state, because the status already shows the pause.
+
+### Captions
+
+- **Date:** the sidecar already records when it wrote each caption file. It keeps
+  that date when a video is renamed, and it is known for existing captions too.
+  Restoring a caption writes it again and gives it a new date.
+- **Origin:** the queue does not reliably record whether a caption was
+  transcribed or extracted from the video, so the interface does not say.
+- **State:** `/v1/files` compares each caption with the file on disk, using the
+  same ownership check as the maintenance commands. It reports `present`,
+  `changed_or_missing`, or `unavailable` when the media storage is not mounted.
+  This way 4.9 offers buttons only where they will work. `/v1/jobs` uses only
+  the database, so that long lists do not read media storage.
 
 ## Authentication
 
@@ -152,14 +166,15 @@ Tapping or clicking it opens a panel, so it does not depend on hovering.
 The icon gets a dot when the sidecar cannot be reached, reports a health
 problem, or has failed jobs. The dot's meaning is also in the icon's label.
 Status is checked on page load, when the panel opens, and every 15 seconds only
-while the panel or queue page is visible.
+while the panel or queue page is visible. Stash draws its utility buttons twice,
+once for the collapsed menu, so both copies must share one check.
 
 ### Queue page
 
 At `/stash-automation`. It shows the status summary, then jobs filtered by
-Waiting, Failed, Skipped, or Finished, 50 at a time. Waiting is the default,
-with the running job first. Each row shows the file name, linked to its scene,
-the result in plain words, and the time if known. The browser looks up scenes
+Waiting, Failed, Skipped, Finished, or Not scheduled, 50 at a time. Waiting is
+the default, with the running job above it. Each row shows the file name, linked to its scene,
+the result in plain words, and the caption's date if it has one. The browser looks up scenes
 from Stash by file ID.
 
 ### Scene section
@@ -168,12 +183,13 @@ A **Subtitles** section in the File Info tab, with one entry per video file:
 
 ```text
 Subtitles
-video.mp4    English, transcribed 24 Dec
+video.mp4    English, added 24 Dec
 other.mp4    Skipped: too little speech
 third.mp4    Not monitored by Stash Automation
 ```
 
-It loads when the tab is opened, not with every scene page.
+It loads when the tab is opened, not with every scene page. Stash builds this tab
+in the background with the page, so the section must detect when it is visible.
 
 ### Wording and errors
 
@@ -202,10 +218,13 @@ interface as experimental.
 
 ## Testing
 
+- First, in a disposable Stash 0.32: confirm that a plugin session can read the
+  API key and that files can be looked up by ID. If either fails, the design
+  needs a change before anything else is built.
 - API: authentication, an empty or changed key, limits, missing tables, disabled
-  subtitles, a busy port, and a check that no request can write to the database.
-- Upgrade: an existing 4.7 database gains `settled_at`, and the 4.7 queries
-  still work on it.
+  subtitles, videos that are not scheduled, several captions on one file, edited,
+  missing and unavailable captions, a busy port, and a check that no request can
+  write to the database or media.
 - Plugin script: run as a real process against local fake Stash and sidecar
   servers, covering every message in the table above and confirming that the key
   is never in its output.
