@@ -72,9 +72,9 @@ class StatusApiTests(unittest.TestCase):
         status, body = self.request('/v1/files?id=7&id=8')
         self.assertEqual((status, [record['state'] for record in body['files']]), (200, ['skipped', 'not_monitored']))
 
-    def post(self, body, **options):
+    def post(self, body, *, path='/v1/requests', **options):
         body = body if isinstance(body, bytes) else json.dumps(body).encode()
-        return self.request('/v1/requests', method='POST', body=body, **options)
+        return self.request(path, method='POST', body=body, **options)
 
     def requests(self):
         with closing(sqlite3.connect(self.db_path)) as db:
@@ -119,6 +119,52 @@ class StatusApiTests(unittest.TestCase):
             self.assertEqual(self.post(valid), (409, {'error': 'changes_off'}))
             self.assertEqual(self.request('/v1/files?id=7')[1]['files'][0]['actions'], [])
         self.assertEqual(self.requests(), [])
+
+    def test_work_is_paused_and_resumed(self):
+        self.assertTrue(self.request('/v1/status')[1]['manage'])
+        for paused, scope in ((True, 'all'), (True, 'all'), (False, 'none')):
+            status, body = self.post({'paused': paused}, path='/v1/pause')
+            self.assertEqual((status, body['subtitles']['pause'], body['enabled'], body['version']),
+                             (200, scope, True, '4.9'))
+            self.assertEqual(self.request('/v1/status')[1], body)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            subtitle_queue.set_pause(db, 'backfill')
+        self.assertEqual(self.post({'paused': False}, path='/v1/pause')[1]['subtitles']['pause'], 'none')
+
+    def set_failed(self):
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("UPDATE subtitle_jobs SET status='failed', skip_reason=NULL")
+
+    def test_failed_videos_are_retried(self):
+        for body in ({'file_id': '7'}, {'all_failed': True}):
+            with self.subTest(body):
+                self.set_failed()
+                page = self.request('/v1/jobs?state=failed')[1]
+                self.assertEqual((page['retryable'], page['jobs'][0]['retry']), (1, True))
+                self.assertEqual(self.post(body, path='/v1/retry'), (200, {'retried': 1, 'enabled': True}))
+                self.assertEqual(self.request('/v1/status')[1]['subtitles']['counts']['pending'], 1)
+        self.assertEqual(self.post({'file_id': '7'}, path='/v1/retry'), (409, {'error': 'nothing_to_retry'}))
+        self.assertEqual(self.post({'all_failed': True}, path='/v1/retry'), (200, {'retried': 0, 'enabled': True}))
+
+    def test_queue_changes_that_are_refused(self):
+        self.set_failed()
+        before = self.request('/v1/status')[1]
+        for path, valid, invalid in (
+            ('/v1/pause', {'paused': True}, (b'', b'{', [], {}, {'paused': 1}, {'paused': 'all'}, {'paused': None})),
+            ('/v1/retry', {'file_id': '7'}, (b'', [], {}, {'file_id': 7}, {'file_id': '../7'}, {'all_failed': False},
+                                             {'all_failed': 1}, {'all_failed': True, 'file_id': '7'})),
+        ):
+            with self.subTest(path):
+                self.assertEqual(self.post(valid, path=path, key='wrong'), (401, {'error': 'unauthorized'}))
+                self.assertEqual(self.request(path), (405, {'error': 'method_not_allowed'}))
+                for body in (*invalid, {**valid, 'more': 'x' * 2000}):
+                    self.assertEqual(self.post(body, path=path), (400, {'error': 'bad_request'}), body)
+                with patch.dict(self.server.info, manage=False):
+                    self.assertEqual(self.post(valid, path=path), (409, {'error': 'changes_off'}))
+        with patch.dict(self.server.info, manage=False):
+            self.assertFalse(self.request('/v1/status')[1]['manage'])
+            self.assertFalse(self.request('/v1/jobs?state=failed')[1]['jobs'][0]['retry'])
+        self.assertEqual(self.request('/v1/status')[1], before)
 
     def test_a_length_the_body_does_not_have(self):
         for length in ('x', '-1', '²'):

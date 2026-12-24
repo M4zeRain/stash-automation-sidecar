@@ -17,6 +17,7 @@
 !subtitle_regenerate.py
 !subtitle_requests.py
 !subtitle_requeue.py
+!subtitle_retry.py
 !subtitle_speech.py
 !subtitle_status.py
 !subtitle_tracks.py

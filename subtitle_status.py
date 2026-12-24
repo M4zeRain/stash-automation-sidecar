@@ -6,6 +6,7 @@ import time
 
 import subtitle_files
 import subtitle_requests
+import subtitle_retry
 
 
 STATES = ('pending', 'running', 'failed', 'skipped', 'finished', 'not_scheduled')
@@ -83,16 +84,20 @@ def job_record(row, dates):
                 caption_written_at=written_at(dates.get(path)))
 
 
-def jobs(db, state, *, limit, offset):
+def jobs(db, state, *, limit, offset, manage=False):
+    """List one page of jobs. With manage, say which can be retried, and how many there are on every page."""
     if not current_schema(db):
-        return dict(total=0, jobs=[])
+        return dict(total=0, retryable=0, jobs=[])
+    retry = subtitle_retry.RETRYABLE if manage else '0'
     total, = db.execute(f'SELECT count(*) FROM subtitle_jobs WHERE listed=1 AND {STATE}=?', (state,)).fetchone()
+    retryable, = db.execute(f'SELECT count(*) FROM subtitle_jobs WHERE {STATE}=? AND {retry}', (state,)).fetchone()
     rows = db.execute(f'''
-        SELECT {JOB_FIELDS} FROM subtitle_jobs WHERE listed=1 AND {STATE}=?
+        SELECT {retry}, {JOB_FIELDS} FROM subtitle_jobs WHERE listed=1 AND {STATE}=?
         ORDER BY imported_at DESC, file_id LIMIT ? OFFSET ?
     ''', (state, limit, offset)).fetchall()
-    dates = caption_dates(db, [row[1] for row in rows])
-    return dict(total=total, jobs=[job_record(row, dates) for row in rows])
+    dates = caption_dates(db, [path for _, _, path, *_ in rows])
+    return dict(total=total, retryable=retryable,
+                jobs=[dict(job_record(row, dates), retry=bool(can_retry)) for can_retry, *row in rows])
 
 
 def caption_state(media, video, output):

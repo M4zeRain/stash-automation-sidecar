@@ -1,4 +1,4 @@
-// Shows the Stash Automation sidecar's status in the top bar and on its own page, and manages subtitles in File Info.
+// Shows the Stash Automation sidecar's status in the top bar, manages its queue on a page, and subtitles in File Info.
 (function () {
   "use strict";
 
@@ -68,6 +68,8 @@
     nothing_to_cancel: "it has already started or was cancelled",
     subtitle_changed: "the subtitle was replaced after the request",
     changes_off: "Stash Automation cannot change subtitles now",
+    nothing_to_retry: "it is no longer failed or skipped",
+    request_waiting: "a change to its subtitle is waiting",
     failed: "an error occurred. See the sidecar's log",
   };
   const ERRORS = {
@@ -119,15 +121,32 @@
   }
 
   // One status shared by every part of the plugin. Stash draws the top bar buttons twice.
-  const status = { result: null, pending: null, listeners: new Set(), viewers: 0 };
+  const status = { result: null, pending: null, listeners: new Set(), viewers: 0, changes: 0 };
+
+  function publishStatus(result) {
+    status.result = result;
+    status.listeners.forEach((listener) => listener(result));
+  }
 
   function refreshStatus() {
+    const { changes } = status;
     status.pending ??= ask({ operation: "status" }).then((result) => {
-      status.result = result;
       status.pending = null;
-      status.listeners.forEach((listener) => listener(result));
+      // An answer that a change overtook could show the state before it.
+      if (changes !== status.changes) return refreshStatus();
+      publishStatus(result);
     });
     return status.pending;
+  }
+
+  // Change the queue. Resolves to the answer.
+  async function changeQueue(args) {
+    status.changes += 1;
+    const result = await ask(args);
+    status.changes += 1;
+    if (result.ok && result.data.subtitles) publishStatus(result);
+    else await refreshStatus();
+    return result;
   }
 
   setInterval(() => {
@@ -210,7 +229,9 @@
     const { subtitles } = data;
     if (!data.enabled) return "Turned off";
     if (data.mode !== "apply") return "Dry run, nothing is processed";
-    if (subtitles.current) return `Working on ${fileName(subtitles.current.path)}`;
+    const paused = subtitles.pause === "all";
+    if (subtitles.current) return `Working on ${fileName(subtitles.current.path)}${paused ? ", then paused" : ""}`;
+    if (paused) return "Paused until you resume";
     if (subtitles.hold_until) return `Waiting for Subgen until ${time(subtitles.hold_until * 1000)}`;
     return "Idle";
   }
@@ -219,6 +240,9 @@
     const wording = REQUESTS[action] || { waiting: action, failed: action };
     return reason ? `${wording.failed}: ${REFUSALS[reason] || reason}` : `${wording.waiting} ${WAITS_FOR[waitsFor] || ""}`.trim();
   }
+
+  const describeFailure = ({ error, detail }) =>
+    (error === "refused" ? REFUSALS[detail] || detail : ERRORS[error] || detail || error);
 
   // What Stash's player shows, so that a reload is suggested only after a real change.
   const playable = (record) => JSON.stringify((record?.captions || []).map((caption) => [caption.language, caption.written_at]));
@@ -311,15 +335,38 @@
 
   // Queue page
 
-  function JobRow({ job, sceneId }) {
+  function JobRow({ job, sceneId, retry }) {
     const name = fileName(job.path);
     return h("li", null,
-      h("div", { className: "stash-automation-name", title: job.path }, sceneId ? h(Link, { to: `/scenes/${sceneId}` }, name) : name),
-      h("div", { className: "stash-automation-result" },
-        describeJob(job),
-        job.caption_written_at && h("span", { className: "text-muted" }, ` · subtitle added ${day(job.caption_written_at)}`),
-        job.last_error &&
-          h("details", null, h("summary", null, "Details"), h("code", null, job.last_error))));
+      h("div", { className: "stash-automation-job" },
+        h("div", { className: "stash-automation-name", title: job.path }, sceneId ? h(Link, { to: `/scenes/${sceneId}` }, name) : name),
+        h("div", { className: "stash-automation-result" },
+          describeJob(job),
+          job.caption_written_at && h("span", { className: "text-muted" }, ` · subtitle added ${day(job.caption_written_at)}`),
+          job.last_error &&
+            h("details", null, h("summary", null, "Details"), h("code", null, job.last_error)))),
+      job.retry && h("div", { className: "stash-automation-actions" },
+        h(Button, { size: "sm", variant: "secondary", "aria-label": `Retry: ${name}`, onClick: () => retry(job) }, "Retry")));
+  }
+
+  function PauseButton({ data }) {
+    const [busy, setBusy] = React.useState(false);
+    const [problem, setProblem] = React.useState(null);
+    if (!data.manage) return null;
+    const paused = data.subtitles.pause !== "none";
+    async function change() {
+      if (busy) return;
+      setBusy(true);
+      setProblem(null);
+      const result = await changeQueue({ operation: "pause", paused: !paused });
+      setBusy(false);
+      if (!result.ok) setProblem(`Could not ${paused ? "resume" : "pause"}: ${describeFailure(result)}`);
+    }
+    // A disabled button would lose the keyboard focus.
+    return h(React.Fragment, null,
+      h("div", { className: "stash-automation-actions" },
+        h(Button, { size: "sm", variant: paused ? "primary" : "secondary", "aria-disabled": busy, onClick: change }, paused ? "Resume" : "Pause")),
+      problem && h("p", { className: "stash-automation-problem", role: "alert" }, problem));
   }
 
   function QueuePage() {
@@ -330,10 +377,16 @@
     const page = Math.max(1, parseInt(query.get("page"), 10) || 1);
     const [list, setList] = React.useState(null);
     const latest = React.useRef(0);
+    const [retried, setRetried] = React.useState({ count: 0 });
+    const outcome = React.useRef(null);
+    const retrying = React.useRef(false);
     // Reload the list when the queue changes, not on every status check.
     const version = result?.ok ? JSON.stringify([result.data.subtitles.counts, result.data.subtitles.current]) : result?.error;
 
-    React.useEffect(() => setList(null), [state, page]);
+    React.useEffect(() => {
+      setList(null);
+      setRetried(({ count }) => ({ count }));
+    }, [state, page]);
     React.useEffect(() => {
       if (!result) return;
       const request = ++latest.current;
@@ -348,12 +401,31 @@
       return () => {
         latest.current += 1;
       };
-    }, [state, page, version]);
+    }, [state, page, version, retried.count]);
+
+    // Without a job, retry every failed video.
+    async function retry(job) {
+      if (retrying.current) return;
+      retrying.current = true;
+      outcome.current?.focus({ preventScroll: true }); // The button that was used disappears.
+      const answer = await changeQueue(job ? { operation: "retry", id: job.file_id } : { operation: "retry_failed" });
+      retrying.current = false;
+      const what = job ? fileName(job.path) : "the failed videos";
+      const total = answer.data?.retried;
+      setRetried(({ count }) => ({
+        count: count + 1,
+        problem: !answer.ok,
+        text: !answer.ok ? `Could not retry ${what}: ${describeFailure(answer)}`
+          : job ? `${what} is back in the queue.`
+            : total === 1 ? "1 video is back in the queue." : `${total} videos are back in the queue.`,
+      }));
+    }
 
     const show = (nextState, nextPage) => history.push(`${PAGE_PATH}?state=${nextState}&page=${nextPage}`);
     const counts = result?.ok ? result.data.subtitles.counts : {};
     const total = list?.answer.ok ? list.answer.data.total : 0;
     const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    const retryable = state === "failed" && list?.answer.ok ? list.answer.data.retryable : 0;
 
     let content;
     if (!list) content = h(Loading);
@@ -362,18 +434,23 @@
       content = h("p", { className: "text-muted" }, page > 1 ? "Nothing on this page." : "Nothing here.");
     } else {
       content = h("ul", { className: "stash-automation-jobs" }, list.answer.data.jobs.map((job) =>
-        h(JobRow, { key: job.file_id, job, sceneId: list.scenes[job.file_id] })));
+        h(JobRow, { key: job.file_id, job, sceneId: list.scenes[job.file_id], retry })));
     }
 
     return h("div", { className: "stash-automation-page" },
       h("div", { className: "stash-automation-heading" }, h("h2", null, "Stash Automation"), h(StatusLabel, { result }),
-        result?.ok && h("span", { className: "text-muted" }, `Version ${result.data.version}`)),
+        result?.ok && h("span", { className: "text-muted" }, `Version ${result.data.version}`),
+        result?.ok && result.data.enabled && h(PauseButton, { data: result.data })),
       result && !result.ok ? h(Problem, { result }) : result && !result.data.enabled ? h(StatusFacts, { data: result.data }) : h(React.Fragment, null,
         result && h(StatusFacts, { data: result.data }),
         h("h3", null, "Subtitle queue"),
         h("div", { className: "stash-automation-filters", role: "group", "aria-label": "Show" }, FILTERS.map((name) =>
           h(Button, { key: name, size: "sm", variant: name === state ? "primary" : "secondary", "aria-pressed": name === state,
             onClick: () => show(name, 1) }, STATES[name], counts[name] !== undefined && ` ${counts[name]}`))),
+        h("div", { ref: outcome, tabIndex: -1, role: "status",
+          className: `stash-automation-outcome${retried.problem ? " stash-automation-problem" : ""}` }, retried.text),
+        retryable > 1 && h("div", { className: "stash-automation-actions" },
+          h(Button, { size: "sm", variant: "secondary", onClick: () => retry() }, `Retry all ${retryable}`)),
         content,
         (pages > 1 || page > 1) && h("div", { className: "stash-automation-pages" },
           h(ButtonGroup, null,

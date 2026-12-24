@@ -137,6 +137,17 @@
   padding: 0.6rem 0;
 }
 
+.stash-automation-page .stash-automation-jobs > li {
+  align-items: center;
+  display: flex;
+  gap: 0.75rem;
+}
+
+.stash-automation-job {
+  flex: 1;
+  min-width: 0;
+}
+
 .stash-automation-result {
   font-size: 0.9rem;
   opacity: 0.9;
@@ -154,6 +165,16 @@
   margin-top: 0.5rem;
 }
 
+.stash-automation-heading .stash-automation-actions,
+.stash-automation-jobs > li > .stash-automation-job + .stash-automation-actions,
+.stash-automation-heading .stash-automation-problem {
+  margin: 0;
+}
+
+.stash-automation-outcome + .stash-automation-actions {
+  margin-bottom: 1rem;
+}
+
 .stash-automation-confirm p {
   margin: 0.5rem 0 0;
 }
@@ -163,6 +184,7 @@
 }
 
 .stash-automation-confirm:focus,
+.stash-automation-outcome:focus,
 .stash-automation-result:focus {
   outline: none;
 }

@@ -1,4 +1,4 @@
-"""Pass a fixed set of read-only requests from Stash's interface to the sidecar.
+"""Pass a fixed set of requests from Stash's interface to the sidecar.
 
 Stash runs this script for each request, with JSON on standard input. The Stash API key
 proves the request to the sidecar and never leaves this script.
@@ -54,6 +54,12 @@ def build_request(args):
             return '/v1/files?' + urlencode([('id', value) for value in ids]), None
     if operation == 'request' and valid_id(args.get('id')) and args.get('action') in ACTIONS:
         return '/v1/requests', {'file_id': args['id'], 'action': args['action']}
+    if operation == 'pause' and isinstance(args.get('paused'), bool):
+        return '/v1/pause', {'paused': args['paused']}
+    if operation == 'retry' and valid_id(args.get('id')):
+        return '/v1/retry', {'file_id': args['id']}
+    if operation == 'retry_failed':
+        return '/v1/retry', {'all_failed': True}
     raise Problem('bad_request')
 
 

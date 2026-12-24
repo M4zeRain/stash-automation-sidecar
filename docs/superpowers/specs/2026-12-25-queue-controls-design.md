@@ -1,6 +1,6 @@
 # Queue controls design
 
-Status: proposed on 2026-12-25
+Status: approved on 2026-12-25
 
 ## Why
 
@@ -20,7 +20,7 @@ stopping a transcription that is running, and overriding the speech check.
 
 | Approach | Trade-off |
 | --- | --- |
-| **A. The API changes the queue at once (recommended)** | The buttons answer immediately, also during a long transcription. Each change is one transaction that never touches a running job or a file. |
+| **A. The API changes the queue at once (chosen)** | The buttons answer immediately, also during a long transcription. Each change is one transaction that never touches a running job or a file. |
 | B. The worker carries out requests, as for the subtitle buttons | One path for every change, but a pause could wait for hours behind a transcription, which defeats its purpose. |
 | C. Reuse the maintenance command's requeue | It needs a full pause and an idle worker first, so one retry would stop all work. |
 
