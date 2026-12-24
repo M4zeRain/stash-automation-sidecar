@@ -130,7 +130,8 @@ def check_languages(db, **selection):
                                             config.sleeping_gib, config.loaded_gib, config.full_avg60)
         subgen = subgen_client.Subgen(http, config.url, config.asr_timeout)
         for record in subtitle_language.check_finished(
-            db, Media(ROOTS, MEDIA_SENTINEL), admission, subgen, config.max_duration, **selection,
+            db, Media(ROOTS, MEDIA_SENTINEL), admission, subgen, config.max_duration,
+            config.noise_languages, **selection,
         ):
             print(json.dumps(record), flush=True)
 

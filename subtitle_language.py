@@ -1,6 +1,8 @@
 """Choose the spoken language from short samples, and recheck finished subtitle jobs."""
 
+import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -10,6 +12,7 @@ import subtitle_files
 
 
 SAMPLE_SECONDS = 30
+MAX_SAMPLES = 6
 MEMORY_WAIT_SECONDS = 600
 
 
@@ -18,19 +21,36 @@ class CheckStopped(RuntimeError):
 
 
 def sample_starts(duration, attempt=1):
-    """Choose up to three samples that do not overlap, starting elsewhere on each retry."""
+    """Choose samples that do not overlap, starting elsewhere on each retry."""
     first = (0.1, 0.5, 0)[(attempt - 1) % 3]
     starts = []
-    for fraction in (first, 0.5, 0.8, 0.1):
+    for fraction in (first, 0.5, 0.8, 0.1, 0.3, 0.65, 0.95):
         start = max(0, min(duration - SAMPLE_SECONDS, duration * fraction))
-        if len(starts) < 3 and all(abs(start - other) >= SAMPLE_SECONDS for other in starts):
+        if len(starts) < MAX_SAMPLES and all(abs(start - other) >= SAMPLE_SECONDS for other in starts):
             starts.append(start)
     return starts
 
 
-def agreed(heard):
-    """Return the first language heard twice, or None."""
-    return next((code for index, code in enumerate(heard) if code in heard[:index]), None)
+def noise_languages():
+    """Read the languages Whisper tends to report for audio without clear speech."""
+    value = os.getenv('AUTOMATION_SUBTITLE_NOISE_LANGUAGES', 'nn')
+    codes = frozenset(code.strip().lower() for code in value.split(',') if code.strip())
+    if any(not re.fullmatch('[a-z]{2,3}', code) for code in codes):
+        raise ValueError('AUTOMATION_SUBTITLE_NOISE_LANGUAGES must be a comma-separated list of language codes')
+    return codes
+
+
+def agreed(heard, noise=frozenset()):
+    """Return the first language heard twice, ignoring noise, or None."""
+    speech = [code for code in heard if code not in noise]
+    return next((code for index, code in enumerate(speech) if code in speech[:index]), None)
+
+
+def choose(heard, noise=frozenset()):
+    """Return English if heard first, else the agreed language, else the first that is not noise."""
+    if heard[0] == 'en':
+        return 'en'
+    return agreed(heard, noise) or next((code for code in heard if code not in noise), heard[0])
 
 
 def selected_jobs(db, *, language=None, file_ids=(), limit=None):
@@ -69,7 +89,7 @@ def wait_for_memory(admission):
         time.sleep(15)
 
 
-def check_finished(db, media, admission, subgen, max_duration, **selection):
+def check_finished(db, media, admission, subgen, max_duration, noise, **selection):
     """Sample finished videos again and report the result without changing jobs or captions."""
     if not media.available():
         raise ValueError('The media sentinel or watched roots are unavailable')
@@ -79,7 +99,7 @@ def check_finished(db, media, admission, subgen, max_duration, **selection):
         counts['checked'] += 1
         record = dict(file_id=file_id, recorded=recorded)
         try:
-            samples = sample_video(media, admission, subgen, Path(path), max_duration)
+            samples = sample_video(media, admission, subgen, Path(path), max_duration, noise)
         except subgen_client.SubgenTimeout:
             raise
         except (OSError, ValueError, subgen_client.SubgenError, subprocess.SubprocessError) as exc:
@@ -89,14 +109,14 @@ def check_finished(db, media, admission, subgen, max_duration, **selection):
             yield record
             continue
         heard = [code for code in samples if code]
-        language = agreed(heard)
-        record.update(samples=samples, result=language or heard[0], agreed=language is not None)
+        language = agreed(heard, noise)
+        record.update(samples=samples, result=choose(heard, noise), agreed=language is not None)
         counts['unclear' if language is None else 'same' if language == recorded else 'different'] += 1
         yield record
     yield dict(summary=counts)
 
 
-def sample_video(media, admission, subgen, video, max_duration):
+def sample_video(media, admission, subgen, video, max_duration, noise):
     samples = []
     with media.directory(video.parent) as fd:
         initial = subtitle_files.signature(fd, video.name)
@@ -115,6 +135,9 @@ def sample_video(media, admission, subgen, video, max_duration):
                     raise
                 except subgen_client.SubgenError:
                     samples.append(None)
+                # Take at least three samples so that disagreement is visible.
+                if len(samples) >= 3 and agreed([code for code in samples if code], noise):
+                    break
     if not any(samples):
         raise subgen_client.SubgenError('Subgen did not identify a spoken language')
     return samples

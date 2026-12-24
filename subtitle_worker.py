@@ -61,6 +61,7 @@ class Config:
     backfill_interval: float
     cleanup_mode: str
     caption_policy: CaptionPolicy | None = None
+    noise_languages: frozenset = frozenset({'nn'})
 
     @classmethod
     def from_env(cls):
@@ -77,6 +78,7 @@ class Config:
             configured_backfill_interval(),
             configured_cleanup_mode(),
             CaptionPolicy.from_env() if switch('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED') else None,
+            subtitle_language.noise_languages(),
         )
 
 
@@ -277,8 +279,9 @@ class Worker:
     def detect_language(self, job, video, fd, initial, source, track, duration, scratch):
         """Return the spoken language, confirming anything but English with samples from elsewhere.
 
-        Whisper can report an unrelated language for music or silence, and Subgen does not return its confidence.
+        Whisper can report an unrelated language for noise or silence, and Subgen does not return its confidence.
         """
+        noise = self.config.noise_languages
         heard = []
         for index, start in enumerate(subtitle_language.sample_starts(duration, job.attempts)):
             sample = scratch / f'sample-{index}.wav'
@@ -296,10 +299,9 @@ class Worker:
                     raise
                 continue
             heard.append(language)
-            if heard == ['en'] or subtitle_language.agreed(heard):
+            if heard == ['en'] or subtitle_language.agreed(heard, noise):
                 break
-        else:
-            language = heard[0]
+        language = subtitle_language.choose(heard, noise)
         if len(heard) > 1:
             log.info('Language samples for file %s: %s; using %s', job.file_id, ', '.join(heard), language)
         self.renew(job, subgen_client.EXTRACT_TIMEOUT + self.config.asr_timeout)
