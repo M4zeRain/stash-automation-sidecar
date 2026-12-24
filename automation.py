@@ -21,6 +21,7 @@ from watchdog.observers import Observer
 
 import directory_cleanup
 import directory_reports
+import folder_review
 import healthcheck
 from stash_tasks import queue
 import status_api
@@ -29,7 +30,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.10'
+VERSION = '4.11'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -88,6 +89,7 @@ MAINTENANCE = os.getenv('AUTOMATION_MAINTENANCE', '0') == '1'
 WEEKLY_GENERATE = os.getenv('AUTOMATION_WEEKLY_GENERATE', '0') == '1'
 EMPTY_DIRECTORY_CLEANUP = os.getenv('AUTOMATION_EMPTY_DIRECTORY_CLEANUP', '0') == '1'
 DIRECTORY_REPORTS_ENABLED = os.getenv('AUTOMATION_DIRECTORY_REPORTS', '0') == '1'
+LEFTOVER_DELETE_ROOTS = os.getenv('AUTOMATION_LEFTOVER_DELETE_ROOTS', '')
 SUBTITLES_ENABLED = os.getenv('AUTOMATION_SUBTITLES', '0') == '1'
 SUBTITLE_BACKFILL = os.getenv('AUTOMATION_SUBTITLE_BACKFILL', '0') == '1'
 SUBTITLE_EXTRACTION = os.getenv('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED', '0').strip().lower() in ('1', 'true')
@@ -196,6 +198,14 @@ def monitored(path):
     return any(path == str(root) or path.startswith(str(root) + '/') for root in ROOTS)
 
 
+def task_folder(path):
+    """Return the folder for a Stash task, or the nearest one above it whose name is valid text."""
+    path = Path(path)
+    while not subtitle_files.valid_text(path):
+        path = path.parent
+    return str(path)
+
+
 def media_file(path):
     p = Path(path)
     return monitored(path) and not p.name.startswith('.') and p.suffix.lower() in EXTENSIONS
@@ -224,7 +234,7 @@ def queue_caption_scans(db):
 
 
 def note_subtitle_removal(db, path, *, directory=False):
-    if SUBTITLES_ENABLED and APPLY:
+    if SUBTITLES_ENABLED and APPLY and subtitle_files.valid_text(path):
         try:
             subtitle_files.mark_cleanup_due(db, path, directory=directory)
         except sqlite3.Error:
@@ -310,6 +320,8 @@ class Handler(FileSystemEventHandler):
 
     def on_modified(self, event):
         if not event.is_directory:
+            if not media_file(event.src_path):
+                self.report_parent(event.src_path)
             note(event.src_path, 'changed')
 
     def on_deleted(self, event):
@@ -371,11 +383,12 @@ def stable_events(db):
                 del changes[path]
     for path, action in ready:
         if action == 'changed':
-            queue(db, 'scan', str(Path(path).parent))
-            log.info('Stable media: %s; queued scan %s', path, Path(path).parent)
+            folder = task_folder(Path(path).parent)
+            queue(db, 'scan', folder)
+            log.info('Stable media: %s; queued scan %s', path, folder)
         else:
             # Clean only the affected parent directory, never the whole library.
-            parent = str(Path(path).parent)
+            parent = task_folder(Path(path).parent)
             queue(db, 'clean', parent)
             note_subtitle_removal(db, path)
             log.info('Removed media: %s; queued cleanup of %s', path, parent)
@@ -413,10 +426,10 @@ def stable_directories(db):
                 continue
             del dir_changes[path]
         if action == 'changed':
-            queue(db, 'scan', path)
+            queue(db, 'scan', task_folder(path))
             log.info('Stable imported directory: %s; queued scan', path)
         elif action == 'deleted':
-            parent = str(Path(path).parent)
+            parent = task_folder(Path(path).parent)
             queue(db, 'clean', parent)
             note_subtitle_removal(db, path, directory=True)
             log.info('Removed media directory: %s; queued cleanup of %s', path, parent)
@@ -712,6 +725,7 @@ def main():
     legacy_cleanup_tasks(db)
     reconcile(db)
     reports = None
+    folders = None
     empty_directory_grace = None
     if EMPTY_DIRECTORY_CLEANUP and APPLY:
         try:
@@ -722,6 +736,10 @@ def main():
         directory_reports.initialize(db)
         reports = directory_reports.DirectoryReports(
             subtitle_files.Media(ROOTS, MEDIA_SENTINEL), EXTENSIONS, STABLE,
+        )
+        reports.recheck_leftovers(db)
+        folders = folder_review.FolderReview(
+            reports, folder_review.delete_roots(LEFTOVER_DELETE_ROOTS, ROOTS), manage=APPLY,
         )
     moves = subtitle_moves.MoveLog(STABLE) if SUBTITLES_ENABLED and APPLY else None
     observer = Observer()
@@ -751,6 +769,7 @@ def main():
         os.getenv('AUTOMATION_API_PORT', ''), DB_PATH, subtitle_files.Media(ROOTS, MEDIA_SENTINEL),
         dict(version=VERSION, mode='apply' if APPLY else 'dry-run', subtitles_enabled=SUBTITLES_ENABLED,
              manage=worker is not None, caption_policy=caption_policy),
+        folders=folders,
     )
     last = 0
     try:

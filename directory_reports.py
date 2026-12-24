@@ -13,6 +13,8 @@ import threading
 import time
 
 import directory_cleanup
+import folder_review
+from subtitle_files import valid_text
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +25,7 @@ def initialize(db):
             path TEXT PRIMARY KEY, finding TEXT NOT NULL, observed_at REAL NOT NULL
         )""")
         directory_cleanup.initialize(db)
+        folder_review.initialize(db)
 
 
 class DirectoryReports:
@@ -38,7 +41,7 @@ class DirectoryReports:
         if not path:
             return
         path = Path(path)
-        if path in self.media.roots or not any(root in path.parents for root in self.media.roots):
+        if not valid_text(path) or path in self.media.roots or not any(root in path.parents for root in self.media.roots):
             return
         if media_removed:
             try:
@@ -55,6 +58,14 @@ class DirectoryReports:
             self.pending[path] = (
                 time.monotonic(), removed or media_removed, cleanup_identity or previous_identity,
             )
+
+    def recheck_leftovers(self, db):
+        """Look again at recorded leftovers, because they can change while the sidecar is stopped."""
+        for path, in db.execute("SELECT path FROM directory_reports WHERE finding='leftovers'").fetchall():
+            root = next((root for root in self.media.roots if root in Path(path).parents), None)
+            # An empty watched directory can be a disk that is not mounted yet. Its folders are not gone.
+            if root is not None and os.listdir(root):
+                self.note(path)
 
     def note_owned_caption_removal(self, path, info):
         self.note(path, cleanup_identity=directory_cleanup.identity(info))
@@ -95,6 +106,7 @@ class DirectoryReports:
         try:
             with self.media.directory(path) as fd:
                 finding = self.classify(fd, allow_leftovers, self.media.sentinel.parent == path)
+                folder = folder_review.read(fd, self.extensions) if finding == 'leftovers' else None
                 info = os.fstat(fd)
                 self.media.check_directory(path, fd)
         except (FileNotFoundError, NotADirectoryError):
@@ -111,10 +123,15 @@ class DirectoryReports:
                     "DELETE FROM directory_cleanup_candidates WHERE path=? OR substr(path,1,length(?))=?",
                     (str(path), prefix, prefix),
                 )
+                db.execute(
+                    "DELETE FROM folder_review_kept WHERE path=? OR substr(path,1,length(?))=?",
+                    (str(path), prefix, prefix),
+                )
             return
         confirmed_removal = cleanup_identity == directory_cleanup.identity(info)
         with db:
             directory_cleanup.observe(db, str(path), finding, info, confirmed_removal)
+            folder_review.observe(db, str(path), folder)
             if finding is None:
                 db.execute("DELETE FROM directory_reports WHERE path=?", (str(path),))
             else:
@@ -244,6 +261,7 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     modes.add_argument('--audit-empty', action='store_true', help='find existing empty watched subdirectories')
     modes.add_argument('--cleanup-history', action='store_true', help='show recent automatic directory removals')
     modes.add_argument('--cleanup-queue', action='store_true', help='show the automatic cleanup queue')
+    modes.add_argument('--deleted-files', action='store_true', help='show files deleted from the plugin page')
     modes.add_argument('--preview-cleanup', action='store_true', help='recheck older empty directory reports')
     parser.add_argument('--grace-seconds', type=float, help='minimum age for a cleanup candidate (default: 3600)')
     args = parser.parse_args(argv)
@@ -266,8 +284,8 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
             if args.cleanup_queue:
                 print_cleanup_queue(db)
                 return
-            if args.cleanup_history:
-                for record in directory_cleanup.history(db):
+            if args.cleanup_history or args.deleted_files:
+                for record in (folder_review if args.deleted_files else directory_cleanup).history(db):
                     print(json.dumps(record))
                 return
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='directory_reports'").fetchone() is None:

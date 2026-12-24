@@ -66,6 +66,7 @@ class StashPluginTests(unittest.TestCase):
             (dict(operation='status'), '/v1/status'),
             (dict(operation='jobs', state='skipped', offset=50), '/v1/jobs?state=skipped&limit=50&offset=50'),
             (dict(operation='files', ids=['7', '8']), '/v1/files?id=7&id=8'),
+            (dict(operation='folders', view='kept', offset=50), '/v1/folders?view=kept&limit=50&offset=50'),
         ):
             with self.subTest(args):
                 self.sidecar.requests.clear()
@@ -82,6 +83,8 @@ class StashPluginTests(unittest.TestCase):
             (dict(operation='pause', paused=False), '/v1/pause', {'paused': False}),
             (dict(operation='retry', id='7'), '/v1/retry', {'file_id': '7'}),
             (dict(operation='retry_failed'), '/v1/retry', {'all_failed': True}),
+            (dict(operation='folder', path='/media/ž', fingerprint='0a', action='keep'), '/v1/folders',
+             {'path': '/media/ž', 'fingerprint': '0a', 'action': 'keep'}),
         ):
             with self.subTest(args):
                 self.sidecar.requests.clear()
@@ -137,7 +140,11 @@ class StashPluginTests(unittest.TestCase):
         self.assertFalse(self.sidecar.requests)
 
     def test_unknown_operations_and_arguments_are_refused(self):
-        for args in ({}, dict(operation='delete'), dict(operation='jobs'), dict(operation='jobs', state='a&b=c'),
+        for args in ({}, dict(operation='folders', view='all'), dict(operation='folders'),
+                     dict(operation='folder', path=7, fingerprint='0a', action='keep'),
+                     dict(operation='folder', path='/media', fingerprint='0a', action='purge'),
+                     dict(operation='folder', path='/media', action='delete'),
+                     dict(operation='delete'), dict(operation='jobs'), dict(operation='jobs', state='a&b=c'),
                      dict(operation='jobs', state='failed', offset=-1), dict(operation='jobs', state='failed', offset='x'),
                      dict(operation='files'), dict(operation='files', ids='7'), dict(operation='files', ids=['../status']),
                      dict(operation='files', ids=[str(number) for number in range(21)]),

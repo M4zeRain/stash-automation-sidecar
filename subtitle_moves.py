@@ -34,6 +34,8 @@ class MoveLog:
         self.found = {}  # By the caption's staging name. Only the subtitle worker uses it.
 
     def note(self, source, target, *, directory=False):
+        if not subtitle_files.valid_text(target):
+            return  # Its new path cannot be stored.
         if directory or any(Path(path).suffix.lower() in subtitle_files.VIDEO_EXTENSIONS for path in (source, target)):
             with self.lock:
                 self.entries.append((time.monotonic(), source, target))
@@ -121,7 +123,8 @@ def search(roots):
         for folder, _, names in os.walk(root):
             for path in (os.path.join(folder, name) for name in names):
                 suffix = os.path.splitext(path)[1].lower()
-                if suffix not in subtitle_files.VIDEO_EXTENSIONS and suffix != '.srt':
+                if (suffix not in subtitle_files.VIDEO_EXTENSIONS and suffix != '.srt'
+                        or not subtitle_files.valid_text(path)):
                     continue
                 found = look(path)
                 if found and suffix == '.srt':

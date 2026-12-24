@@ -1,13 +1,13 @@
 # Stash plugin
 
 The optional plugin shows the sidecar's status inside Stash and manages the
-subtitle queue and generated subtitles. The sidecar works the same without it.
+subtitle queue, generated subtitles, and folders with leftover files. The sidecar works the same without it.
 
 - **Top bar icon:** opens a panel with the current state. A dot means that the
   sidecar cannot be reached, reports a problem, or has failed subtitle jobs.
-- **Queue page:** lists waiting, failed, skipped, finished, and unscheduled
+- **Page:** lists waiting, failed, skipped, finished, and unscheduled
   videos, with links to their scenes. Buttons pause and resume subtitle work and
-  retry videos.
+  retry videos. A **Folders** view lists folders with leftover files.
 - **Scenes:** the **File Info** tab shows the subtitles the sidecar added to each
   file, or why it added none. Buttons remove, restore, or regenerate them.
 
@@ -55,6 +55,37 @@ existing subtitle, an unclear built-in subtitle, another video with the same nam
 or a missing language. With too little speech, no audio, or no usable text the result
 would be the same. If you removed the subtitle, **Restore** on the scene page brings
 it back.
+
+## Review folders with leftover files
+
+When a video, audio file, or image is removed, other files can stay behind in its
+folder. The **Folders** view on the same page lists these folders and their files. It
+appears if [directory reports or automatic empty-directory cleanup](operations.md) is
+on.
+
+| Button | What it does |
+| --- | --- |
+| **Keep** | Hides the folder. It returns to the list if its files change. |
+| **Show again** | Puts a folder from the **Kept** list back. |
+| **Delete** | Asks first, then permanently deletes the files shown, and the folder if it is empty then. |
+
+**Delete** is off until you name the watched directories where it is allowed:
+
+```yaml
+AUTOMATION_LEFTOVER_DELETE_ROOTS: /media/downloads
+```
+
+Separate several directories with colons. Leave out torrent directories, because a
+torrent client can still manage the remaining files.
+
+A folder can be deleted once nothing in it has changed for an hour, so that a download
+in progress is left alone. Nothing is deleted if the files changed after the page showed
+them, or if there are more than 50. The sidecar never deletes subfolders, media files,
+or a folder on another volume. To see what was deleted, use the
+[directory report](operations.md).
+
+The list covers what the sidecar saw while directory reports or cleanup was on. It
+leaves out folders that have subfolders. A change shows up after a few minutes.
 
 ## Manage a scene's subtitles
 
