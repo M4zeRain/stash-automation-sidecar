@@ -116,7 +116,7 @@ A job has `file_id, path, state, origin, attempts, skip_reason, last_error, lang
 - [ ] Write the interface: one shared status store for both copies of the top bar icon; a panel that opens on click, and closes on Escape or an outside click; the page at `/stash-automation`; and a section appended with `patch.after("SceneFileInfoPanel")` that loads through an `IntersectionObserver`. Text goes through React, never `innerHTML`. Each part is registered separately, so one failure leaves the others working.
 - [ ] Look up scenes with `findFiles(ids:)`. If that fails, look the files up one by one and show the missing ones without a link.
 - [ ] Use the messages from the spec's table word for word.
-- [ ] Check in the disposable Stash with a disposable sidecar API, at 1280 and 390 pixels wide: icon and dot, panel, every filter, paging, a deleted file, a file name containing `<b>"ž"</b>`, a scene with two files, fast switching between scenes, the sidecar stopped, the wrong key, and no console errors. Confirm that other pages send one status call per load.
+- [ ] Check in the disposable Stash with a disposable sidecar API, at 1280 and 390 pixels wide: icon and dot, panel, every filter, paging, a deleted file, a file name containing `<b>"ž"`, a scene with two files, fast switching between scenes, the sidecar stopped, the wrong key, and no console errors. Confirm that other pages send one status call per load.
 - [ ] Write `docs/plugin.md` (install, update, remove, pin the Stash version, messages) and link it from the README. Commit.
 
 ### Finish

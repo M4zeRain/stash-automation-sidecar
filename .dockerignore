@@ -15,5 +15,6 @@
 !subtitle_regenerate.py
 !subtitle_requeue.py
 !subtitle_speech.py
+!subtitle_status.py
 !subtitle_tracks.py
 !subtitle_worker.py
