@@ -146,6 +146,7 @@
   color: #ffb366;
 }
 
+.stash-automation-confirm:focus,
 .stash-automation-result:focus {
   outline: none;
 }

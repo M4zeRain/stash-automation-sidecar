@@ -158,6 +158,28 @@ class RegenerateTests(CaptionFixture):
         self.assertEqual(self.job(), job)
         self.assertFalse(self.backups())
 
+    def test_apply_stops_if_work_resumes_during_the_command(self):
+        self.add_finished()
+        original = subtitle_regenerate.save
+
+        def save(db, *args):
+            original(db, *args)
+            subtitle_queue.set_pause(db, 'none')
+
+        with patch.object(subtitle_regenerate, 'save', save), self.assertRaisesRegex(SystemExit, 'Pause all'):
+            self.regenerate('--apply')
+        self.assertEqual((self.caption().read_bytes(), self.job()[0]), (OLD, 'finished'))
+
+    def test_apply_works_on_the_queue_of_an_older_release(self):
+        """The sidecar adds new tables only while subtitles are on."""
+        for command, result in ((self.regenerate, 'queued'), (self.restore, 'staged')):
+            with self.subTest(result):
+                if result == 'queued':
+                    self.add_finished()
+                with self.db:
+                    self.db.execute('DROP TABLE subtitle_requests')
+                self.assertIn(f'file_id=1 {result}', command('--apply'))
+
     def test_edited_caption_is_never_touched(self):
         self.add_finished()
         self.caption().write_bytes(OLD + b'\n2\n00:00:02,000 --> 00:00:03,000\nMy edit.\n')

@@ -15,7 +15,8 @@ work. The maintainer wants to do it from the scene page, on desktop and phone.
 - Keep a removed subtitle removed when its video is renamed.
 
 Not included: pausing, resuming, or retrying jobs (4.10), actions on many files at
-once, and changes to subtitles that the sidecar did not write.
+once, changes to subtitles that the sidecar did not write, and changes to
+languages other than English.
 
 ## Approaches
 
@@ -58,11 +59,13 @@ at most 1 KiB. An action that is not possible is refused with status 409 and the
 reason, and nothing is stored. This is the only path that can write, and it only
 writes to the new table.
 
-`subtitle_requests` holds one request per file: action, time, and for a failed
+`subtitle_requests` holds one request per file: action, time, the subtitle it was
+made for, and for a failed
 request its end time and reason. A new request replaces the earlier one. A finished
 request is deleted in the same transaction that changes the queue, so a restart
 does not repeat it. A request that was cancelled or replaced in the meantime is not
-carried out. Older releases ignore the table, so a rollback needs no step.
+carried out. Older releases ignore the table, so a rollback needs no step. A
+request that waited through one is dropped if the subtitle was replaced since.
 
 The worker handles requests every 15 seconds before it claims a job. An error in one
 request is recorded for that request and does not stop the others or the queue. If
@@ -78,7 +81,8 @@ show no buttons without them.
 
 Stash keeps the file's ID when a video is renamed. If its size and modification
 time are unchanged, a video whose subtitle was removed by choice keeps that state
-under its new path. Any other video is still checked again, as today.
+under its new path. A finished video whose subtitles were all followed stays
+finished. Any other video is still checked again, as today.
 
 ## Access
 

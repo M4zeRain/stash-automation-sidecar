@@ -210,6 +210,32 @@ class SubtitleQueueTests(unittest.TestCase):
         self.discover(self.video('1', 1, path=str(self.root / 'again.mkv'), size=200))
         self.assertEqual(job()[1:], ('pending', None))
 
+    def test_a_finished_video_stays_finished_when_its_caption_followed_a_rename(self):
+        def job():
+            return self.db.execute('SELECT path, status FROM subtitle_jobs').fetchone()
+
+        def follow(path):
+            with self.db:
+                self.db.execute("UPDATE subtitle_jobs SET status='finished'")
+                self.db.execute('DELETE FROM subtitle_outputs')
+                self.db.execute("""
+                    INSERT INTO subtitle_outputs(caption_path, video_path, signature, staging_name, device, inode,
+                                                 mtime, digest, published)
+                    VALUES ('caption', ?, '', '', '', '', '', '', 1)
+                """, (str(path),))
+
+        second, third = self.root / 'renamed.mkv', self.root / 'again.mkv'
+        self.discover(self.video('1', 1))
+        follow(second)
+        self.discover(self.video('1', 1, path=second))
+        self.assertEqual(job(), (str(second), 'finished'))
+        follow(second)
+        self.discover(self.video('1', 1, path=third))
+        self.assertEqual(job(), (str(third), 'pending'))
+        follow(second)
+        self.discover(self.video('1', 1, path=second, size=200))
+        self.assertEqual(job(), (str(second), 'pending'))
+
     def test_unlisted_and_out_of_scope_paths_are_unclaimable(self):
         video = self.video('gone', 9)
         self.discover(video, backfill=True)

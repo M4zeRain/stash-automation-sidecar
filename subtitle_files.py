@@ -162,11 +162,12 @@ def same_output(actual, output):
     return stat.S_ISREG(actual.st_mode) and str(actual.st_dev) == output.device and str(actual.st_ino) == output.inode
 
 
-def prepare(media, fd, video, expected_signature, payload, *, language=None):
-    """Describe a caption that can be staged now, or return None."""
+def prepare(media, fd, video, expected_signature, payload, *, language=None, ignore=None):
+    """Describe a caption that can be staged now, or return None. The caller can ignore one it will remove."""
     media.check_directory(video.parent, fd)
     target = caption_path(video, language)
-    if signature(fd, video.name) != expected_signature or caption_blocked(fd, video, target, language):
+    if (signature(fd, video.name) != expected_signature
+            or caption_blocked(fd, video, target, language, ignore=ignore)):
         return None
     staging_name = f'.stash-subtitle-{uuid4().hex}.tmp'
     return Output(str(target), str(video), expected_signature, staging_name, '', '', '', sha256(payload).hexdigest(),

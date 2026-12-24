@@ -84,6 +84,7 @@ def initialize(db):
             file_id TEXT PRIMARY KEY,
             action TEXT NOT NULL,
             requested_at REAL NOT NULL,
+            caption TEXT,
             finished_at REAL,
             result TEXT
         )
@@ -123,12 +124,15 @@ def discover(db, scenes, roots, *, now, backfill):
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_id) DO UPDATE SET listed=1 WHERE listed=0
         ''', ((file_id, *video, video[1] <= cutoff) for file_id, video in files.items()))
-        # A renamed video must not get back a caption that was removed by choice.
+        # A renamed video must not get back a caption that was removed by choice. One whose captions
+        # were all followed is still finished, also if backfill has been turned off since.
         db.executemany('''
             UPDATE subtitle_jobs SET path=?, imported_at=?, backfill=?
-            WHERE file_id=? AND status='skipped' AND skip_reason='caption_removed'
-                AND (modified_at, size) = (?, ?) AND path != ?
-        ''', ((path, imported, imported <= cutoff, file_id, modified, size, path)
+            WHERE file_id=? AND (modified_at, size) = (?, ?) AND path != ? AND (
+                (status='skipped' AND skip_reason='caption_removed') OR (status='finished'
+                    AND EXISTS (SELECT 1 FROM subtitle_outputs WHERE video_path=? AND published=1)
+                    AND NOT EXISTS (SELECT 1 FROM subtitle_outputs WHERE video_path=subtitle_jobs.path)))
+        ''', ((path, imported, imported <= cutoff, file_id, modified, size, path, path)
               for file_id, (path, imported, modified, size) in files.items()))
         db.executemany('''
             UPDATE subtitle_jobs SET path=?, imported_at=?, modified_at=?, size=?, backfill=?,

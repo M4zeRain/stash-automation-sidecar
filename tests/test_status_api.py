@@ -127,6 +127,12 @@ class StatusApiTests(unittest.TestCase):
                                .encode('latin-1', 'replace'))
                 self.assertIn(b' 400 ', client.recv(1024))
 
+    def test_a_long_body_is_not_read_before_the_key_is_checked(self):
+        with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=5) as client:
+            client.sendall(b'POST /v1/requests HTTP/1.0\r\nApiKey: wrong\r\nContent-Length: 999999999\r\n\r\n'
+                           + b'x' * status_api.MAX_BODY)
+            self.assertIn(b' 401 ', client.recv(1024))
+
     def test_bad_requests_are_rejected(self):
         many = '&'.join(f'id={number}' for number in range(21))
         for path in ('/v1/jobs', '/v1/jobs?state=other', '/v1/jobs?state=skipped&limit=0',

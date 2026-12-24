@@ -65,7 +65,8 @@
     video_changed: "the video has changed since the copy was saved",
     other_caption_present: "another subtitle is in the way",
     media_unavailable: "the video or its storage is not available",
-    nothing_to_cancel: "it has already started",
+    nothing_to_cancel: "it has already started or was cancelled",
+    subtitle_changed: "the subtitle was replaced after the request",
     changes_off: "Stash Automation cannot change subtitles now",
     failed: "an error occurred. See the sidecar's log",
   };
@@ -219,6 +220,9 @@
     return reason ? `${wording.failed}: ${REFUSALS[reason] || reason}` : `${wording.waiting} ${WAITS_FOR[waitsFor] || ""}`.trim();
   }
 
+  // What Stash's player shows, so that a reload is suggested only after a real change.
+  const playable = (record) => JSON.stringify((record?.captions || []).map((caption) => [caption.language, caption.written_at]));
+
   // Shared pieces
 
   function Problem({ result }) {
@@ -365,33 +369,47 @@
 
   function FileActions({ record, name, busy, act }) {
     const [confirming, setConfirming] = React.useState(false);
+    const question = React.useRef(null);
+    const regenerate = React.useRef(null);
+    const declined = React.useRef(false);
+    // Each button that asks or answers disappears, so move the focus to what replaces it.
+    React.useEffect(() => {
+      if (confirming) question.current?.focus();
+      else if (declined.current) regenerate.current?.focus();
+      declined.current = false;
+    }, [confirming]);
     const actions = record.actions || [];
     const waiting = record.request && !record.request.reason;
-    const button = (label, onClick, variant = "secondary") =>
-      h(Button, { key: label, size: "sm", variant, disabled: busy, onClick, "aria-label": `${label}: ${name}` }, label);
+    const button = (label, onClick, more) =>
+      h(Button, { key: label, size: "sm", variant: "secondary", disabled: busy, onClick, "aria-label": `${label}: ${name}`, ...more }, label);
 
     if (waiting) return h("div", { className: "stash-automation-actions" }, button("Cancel", () => act("cancel")));
     if (confirming && actions.includes("regenerate")) {
-      return h("div", { className: "stash-automation-confirm", role: "group", "aria-label": "Confirm" },
-        h("p", null, "Make a new subtitle? The video has none until it is ready. The current one is saved, so you can go back to it."),
+      const id = `stash-automation-question-${record.file_id}`;
+      return h("div", { ref: question, tabIndex: -1, className: "stash-automation-confirm", role: "group", "aria-labelledby": id },
+        h("p", { id }, "Make a new subtitle? The video has none until it is ready. Newer videos in the queue go first, so an older ",
+          "video can wait for a long time. The current subtitle is saved, so you can go back to it."),
         h("div", { className: "stash-automation-actions" },
           button("Make a new one", () => {
             setConfirming(false);
             act("regenerate");
-          }, "primary"),
-          button("Keep this one", () => setConfirming(false))));
+          }, { variant: "primary" }),
+          button("Keep this one", () => {
+            declined.current = true;
+            setConfirming(false);
+          })));
     }
     if (!actions.length) return null;
     return h("div", { className: "stash-automation-actions" },
       actions.includes("remove") && button("Remove", () => act("remove")),
-      actions.includes("regenerate") && button("Regenerate", () => setConfirming(true)),
+      actions.includes("regenerate") && button("Regenerate", () => setConfirming(true), { ref: regenerate }),
       actions.includes("restore") && button(actions.includes("remove") ? "Use previous" : "Restore", () => act("restore")));
   }
 
   function FileState({ file, record, enabled, update }) {
     const [busy, setBusy] = React.useState(false);
     const [problem, setProblem] = React.useState(null);
-    const [changed, setChanged] = React.useState(false);
+    const [before, setBefore] = React.useState(null);
     const result = React.useRef(null);
     let lines;
     if (record?.captions?.length) lines = record.captions.map(describeCaption);
@@ -406,12 +424,13 @@
       result.current?.focus(); // The button that was used disappears.
       const failure = await update(file.id, action);
       setBusy(false);
-      if (!failure) setChanged(action !== "cancel");
+      if (!failure && action !== "cancel") setBefore(playable(record));
       setProblem(failure && (failure.error === "refused"
         ? describeRequest({ action, reason: failure.detail }) : ERRORS[failure.error] || failure.detail || failure.error));
     }
 
     const settled = record && !record.request && ["finished", "skipped"].includes(record.state);
+    const changed = before !== null && before !== playable(record);
 
     return h("li", null,
       h("div", { className: "stash-automation-name", title: file.path }, fileName(file.path)),

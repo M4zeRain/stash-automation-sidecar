@@ -5,6 +5,7 @@ one thread changes captions and no work has to be paused.
 """
 
 import logging
+from pathlib import Path
 
 import subtitle_regenerate
 from subtitle_regenerate import ELIGIBLE
@@ -55,6 +56,13 @@ def held(db, file_id, action):
     return action == 'regenerate' and paused(db, file_id)
 
 
+def caption(db, file_id):
+    """The current generated caption. Its staging name is unique and survives a rename."""
+    job = subtitle_regenerate.listed_job(db, file_id)
+    output = subtitle_regenerate.generated_output(db, Path(job[0])) if job else None
+    return output.staging_name if output else None
+
+
 def add(db, media, policy, file_id, action, *, now):
     """Store a request, or return the reason why it is not possible."""
     if action == 'cancel':
@@ -63,12 +71,13 @@ def add(db, media, policy, file_id, action, *, now):
         return None if cancelled.rowcount else 'nothing_to_cancel'
     if being_processed(db, file_id):
         return 'being_processed'
+    made_for = caption(db, file_id)
     result = attempt(db, media, policy, file_id, action)
     if result != ELIGIBLE:
         return result
     with db:
-        db.execute('INSERT OR REPLACE INTO subtitle_requests(file_id, action, requested_at) VALUES (?, ?, ?)',
-                   (file_id, action, now))
+        db.execute('INSERT OR REPLACE INTO subtitle_requests(file_id, action, requested_at, caption) VALUES (?, ?, ?, ?)',
+                   (file_id, action, now, made_for))
     return None
 
 
@@ -108,8 +117,10 @@ def finish(db, file_id, action, requested_at, *, now, result):
 def run(db, media, policy, *, now, moves=None):
     """Carry out the waiting requests. A change ends its own request in the same transaction."""
     changed = False
-    rows = db.execute('SELECT file_id, action, requested_at, finished_at FROM subtitle_requests ORDER BY requested_at')
-    for file_id, action, requested_at, finished_at in rows.fetchall():
+    rows = db.execute('''
+        SELECT file_id, action, requested_at, caption, finished_at FROM subtitle_requests ORDER BY requested_at
+    ''')
+    for file_id, action, requested_at, made_for, finished_at in rows.fetchall():
         if finished_at is not None:
             if finished_at <= now - KEEP_SECONDS:
                 with db:
@@ -117,6 +128,11 @@ def run(db, media, policy, *, now, moves=None):
             continue
         if (held(db, file_id, action) or being_processed(db, file_id)
                 or (action != 'restore' and rediscovered(db, file_id)) or moving(db, file_id, moves)):
+            continue
+        if caption(db, file_id) not in (None, made_for):
+            # For example, an older release replaced it after a rollback.
+            log.warning('Subtitle request dropped: %s for file %s: the subtitle is newer', action, file_id)
+            finish(db, file_id, action, requested_at, now=now, result='subtitle_changed')
             continue
         try:
             result = attempt(db, media, policy, file_id, action, apply=True, requested_at=requested_at)

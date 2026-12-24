@@ -1,3 +1,4 @@
+import os
 import time
 import unittest
 from unittest.mock import patch
@@ -59,6 +60,8 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
             self.worker.run_once()
         self.assertFalse(self.caption().exists())
         self.assertEqual(self.job(), ('pending', 0, None, None, None))
+        self.assertEqual(self.db.execute('SELECT kind, target FROM tasks').fetchall(),
+                         [('caption_scan', str(self.root))])
         self.assertEqual(self.record()['actions'], ['restore'])
         self.replace_caption(NEW)
         self.assertEqual(self.record()['actions'], ['remove', 'regenerate', 'restore'])
@@ -98,6 +101,17 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
         self.assertEqual(self.record()['request']['waits_for'], 'video')
         self.assertEqual(self.record('2')['actions'], [])
 
+    def test_a_video_that_is_being_processed_cannot_be_restored(self):
+        self.add_finished()
+        self.add('regenerate')
+        with self.hold_jobs():
+            self.worker.run_once()
+        with self.db:
+            self.db.execute("UPDATE subtitle_jobs SET status='running'")
+        self.assertEqual(self.record()['actions'], [])
+        self.assertEqual(self.add('restore'), 'being_processed')
+        self.assertEqual(self.rows(), [])
+
     def test_impossible_actions_are_refused_and_not_stored(self):
         self.add_finished('1')
         self.assertEqual(self.add('restore'), 'no_saved_caption')
@@ -132,6 +146,37 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
         self.assertIsNone(self.record()['request'])
         self.worker.run_once()
         self.assertEqual(self.rows(), [])
+
+    def test_a_request_does_not_change_a_newer_subtitle(self):
+        """After a rollback, an older release can replace the subtitle while the request waits."""
+        self.add_finished()
+        for action in ('remove', 'regenerate'):
+            with self.subTest(action):
+                self.assertIsNone(self.add(action))
+                self.caption().unlink()
+                with self.db:
+                    self.db.execute('DELETE FROM subtitle_outputs')
+                self.replace_caption(NEW)
+                with self.hold_jobs():
+                    self.worker.run_once()
+                self.assertEqual(self.caption().read_bytes(), NEW)
+                self.assertEqual(self.record()['request'],
+                                 dict(action=action, reason='subtitle_changed', waits_for=None))
+        self.assertIsNone(self.add('remove'))
+        self.worker.run_once()
+        self.assertFalse(self.caption().exists())
+
+    def test_a_newer_request_is_kept_when_the_earlier_one_fails(self):
+        self.add_finished()
+        self.add('remove')
+
+        def replaced(*args, **options):
+            self.assertIsNone(self.add('regenerate'))
+            raise RuntimeError('fixture')
+
+        with patch.object(subtitle_regenerate, 'remove', replaced), self.hold_jobs(), self.assertLogs(level='ERROR'):
+            self.worker.run_once()
+        self.assertEqual(self.rows(), [('1', 'regenerate', None)])
 
     def test_an_error_stops_neither_other_requests_nor_the_queue(self):
         self.add_finished('1')
@@ -273,6 +318,78 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
         with self.hold_jobs():
             self.worker.run_once()
         self.assertEqual((self.job()[0], self.rows()), ('pending', []))
+
+    def prepare_swap(self):
+        self.add_finished()
+        self.add('regenerate')
+        with self.hold_jobs():
+            self.worker.run_once()
+        self.replace_caption(NEW)
+
+    def test_an_edit_made_at_the_last_moment_is_kept(self):
+        self.prepare_swap()
+        for action in ('remove', 'regenerate', 'restore'):
+            with self.subTest(action):
+                original = self.caption().read_bytes()
+                state = self.caption().stat()
+                self.click_during(action, lambda: self.caption().write_bytes(b'my edit'))
+                self.assertEqual(self.caption().read_bytes(), b'my edit')
+                self.assertEqual(self.job()[0], 'finished')
+                self.assertEqual([row[1] for row in self.rows()], [action])
+                self.caption().write_bytes(original)
+                os.utime(self.caption(), ns=(state.st_atime_ns, state.st_mtime_ns))
+
+    def test_a_video_that_changes_at_the_last_moment_keeps_its_subtitle(self):
+        self.prepare_swap()
+        path, = self.db.execute('SELECT path FROM subtitle_jobs').fetchone()
+
+        def move():
+            with self.db:
+                self.db.execute('UPDATE subtitle_jobs SET path=?', (str(self.root / 'moved.mkv'),))
+
+        for action in ('remove', 'regenerate', 'restore'):
+            with self.subTest(action):
+                self.click_during(action, move)
+                self.assertEqual(self.caption().read_bytes(), NEW)
+                self.assertEqual(self.rows(), [('1', action, None)])
+                self.assertEqual(self.db.execute('SELECT published FROM subtitle_outputs').fetchall(), [(1,)])
+                with self.db:
+                    self.db.execute('UPDATE subtitle_jobs SET path=?', (path,))
+
+    def test_a_refused_swap_keeps_the_current_subtitle(self):
+        self.prepare_swap()
+        self.click_during('restore', lambda: (self.root / 'private-fixture-1.eng.srt').write_bytes(b'another tool'))
+        self.assertEqual(self.caption().read_bytes(), NEW)
+        self.assertEqual(self.rows(), [('1', 'restore', 'other_caption_present')])
+        self.assertEqual(self.db.execute('SELECT published FROM subtitle_outputs').fetchall(), [(1,)])
+
+    def test_a_removed_subtitle_can_be_restored_beside_a_similar_video(self):
+        self.add_finished()
+        for name in ('private-fixture-1.mp4', 'private-fixture-1.1080p.mp4'):
+            with self.subTest(name):
+                (self.root / name).write_bytes(b'another version')
+                self.assertEqual(self.record()['actions'], ['remove'])
+                self.add('remove')
+                self.worker.run_once()
+                self.assertEqual(self.record()['actions'], ['restore'])
+                self.caption().write_bytes(b'from another tool')
+                self.assertEqual(self.record()['actions'], [])
+                self.caption().unlink()
+                self.assertIsNone(self.add('restore'))
+                self.worker.run_once()
+                self.assertEqual(self.caption().read_bytes(), OLD)
+                self.assertEqual(self.record()['captions'][0]['language'], 'en')
+                (self.root / name).unlink()
+
+    def test_a_maintenance_command_ends_a_waiting_request(self):
+        self.prepare_swap()
+        self.add('restore')
+        subtitle_queue.set_pause(self.db, 'all')
+        self.assertIn('file_id=1 staged', self.restore('--apply'))
+        for _ in range(3):
+            self.worker.run_once()
+        self.assertEqual(self.caption().read_bytes(), OLD)
+        self.assertEqual(self.rows(), [])
 
     def test_a_request_waits_while_a_renamed_video_is_found_again(self):
         video = self.add_finished()

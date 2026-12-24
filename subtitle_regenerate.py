@@ -13,6 +13,7 @@ from typing import NamedTuple
 from stash_tasks import queue
 import subgen_client
 import subtitle_files
+import subtitle_queue
 from subtitle_requeue import backup_state, require_quiet
 
 
@@ -79,6 +80,11 @@ def regenerate_target(db, fd, policy, file_id, video, *, requested=False):
     return ELIGIBLE, Target(video, signature, output)
 
 
+def restored_language(fd, video):
+    """A similarly named video does not block the worker's default check, so it must not block a restore either."""
+    return None if subtitle_files.ambiguous_video_stem(fd, video) else 'en'
+
+
 def restore_target(db, fd, file_id, video):
     signature = subtitle_files.signature(fd, video.name)
     if signature is None:
@@ -95,7 +101,8 @@ def restore_target(db, fd, file_id, video):
     payload, identity = saved
     if identity != video_identity(signature):
         return 'video_changed', None
-    if subtitle_files.caption_blocked(fd, video, caption, 'en', ignore=caption.name if output else None):
+    if subtitle_files.caption_blocked(fd, video, caption, restored_language(fd, video),
+                                      ignore=caption.name if output else None):
         return 'other_caption_present', None
     return ELIGIBLE, Target(video, signature, output, payload)
 
@@ -176,10 +183,10 @@ def remove_caption(db, media, fd, file_id, target, action, requested_at, *, skip
                 UPDATE subtitle_jobs SET status='skipped', skip_reason=?, last_error=NULL
                 WHERE file_id=? AND path=? AND listed=1 AND status='finished'
             ''', (skip_reason, file_id, str(target.video)))
-            # Stash drops a missing caption when it scans the folder.
-            queue(db, 'caption_scan', str(target.video.parent), commit=False)
         if not reset.rowcount:
             raise subtitle_files.MediaUnavailable('The video changed')
+        # Stash drops a missing caption when it scans the folder. A new one may never be made.
+        queue(db, 'caption_scan', str(target.video.parent), commit=False)
         unlink_caption(db, media, fd, target)
 
 
@@ -263,18 +270,23 @@ def restore(db, media, file_id, *, apply=False, requested_at=None):
                 save(db, file_id, target.payload, target.signature)
             with db:
                 begin(db, file_id, 'restore', requested_at)
-                if target.output is not None:
-                    unlink_caption(db, media, fd, target)
-                # The worker publishes staged captions even while paused. Publishing here as well could race with it.
-                output = subtitle_files.prepare(media, fd, video, target.signature, target.payload, language='en')
-                if output is None or not subtitle_files.insert_staged(db, output, target.payload):
-                    raise CaptionInTheWay
                 finished = db.execute('''
                     UPDATE subtitle_jobs SET status='finished', retry_at=0, skip_reason=NULL, last_error=NULL
                     WHERE file_id=? AND path=?
                 ''', (file_id, str(video)))
                 if not finished.rowcount:
                     raise subtitle_files.MediaUnavailable('The video changed')
+                # Check everything before the current caption is removed.
+                output = subtitle_files.prepare(
+                    media, fd, video, target.signature, target.payload, language=restored_language(fd, video),
+                    ignore=Path(target.output.caption_path).name if target.output else None)
+                if output is None:
+                    raise CaptionInTheWay
+                if target.output is not None:
+                    unlink_caption(db, media, fd, target)
+                # The worker publishes staged captions even while paused. Publishing here as well could race with it.
+                if not subtitle_files.insert_staged(db, output, target.payload):
+                    raise CaptionInTheWay
     except CaptionInTheWay:
         return 'other_caption_present'
     except OSError:
@@ -289,6 +301,7 @@ def run(db, db_path, file_ids, action, *, apply=False, destination=None):
     file_ids = tuple(dict.fromkeys(file_ids))
     if apply:
         require_quiet(db)
+        subtitle_queue.initialize(db)  # The sidecar adds new tables only while subtitles are on.
         if any(action(db, file_id) == ELIGIBLE for file_id in file_ids):
             print(f'SQLite backup saved to {backup_state(db_path, destination)}', flush=True)
     for file_id in file_ids:
