@@ -219,10 +219,41 @@ those samples. When no two samples agree on a language, `agreed` is `false`.
 This is often a sign of noise, music, or little speech. The last line counts the
 results. Select videos with `--language` or `--file-id`.
 
+## Measure speech
+
+A language result does not prove that a video contains speech. Whisper can report
+English for noise, and `check-language` can then show `agreed` as `true`.
+
+`check-speech` measures speech in finished videos with
+[Silero VAD](https://github.com/snakers4/silero-vad). It runs on the CPU inside
+the sidecar, does not contact Subgen, and does not change jobs or captions. You
+do not need to pause subtitle work. The detector is installed only on x86_64.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance check-speech --file-id 123 --file-id 456
+docker compose exec -T stash-automation python -m subtitle_maintenance check-speech --all
+```
+
+Select videos with `--file-id`, `--language` or `--all`, and use `--limit` to
+check fewer. Each line reports:
+
+| Field | Meaning |
+| --- | --- |
+| `duration_seconds` | Length of the audio track that the subtitle worker would use. |
+| `speech_seconds` | Total time that the detector scored as speech. |
+| `confident_seconds` | The part of that time with a high score. |
+| `longest_seconds` | The longest unbroken stretch of speech. |
+
+The last line adds the audio checked, elapsed time, CPU time and peak memory. In
+a development test, one hour of 720p video took about 13 seconds and 135 MiB.
+The detector can miss whispering and can count other voice sounds as speech, so
+compare its results with videos you know.
+
 ## Regenerate selected subtitles
 
 `regenerate` replaces captions that the sidecar generated, for example after
-`check-language` hears a different language than the one recorded. Select each
+`check-language` hears a different language than the one recorded. Confirm first
+that the video contains speech. Select each
 video by its Stash file ID. Without `--apply`, the command only previews.
 
 ```sh
