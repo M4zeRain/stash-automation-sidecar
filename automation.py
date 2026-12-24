@@ -29,7 +29,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.9'
+VERSION = '4.9.1'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',

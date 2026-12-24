@@ -134,8 +134,15 @@ keeps track of the SRT it generated. After the change has settled for two
 minutes, it follows an SRT that was renamed with the video. If the SRT was left
 behind, the worker renames it to match the video. It leaves edited captions,
 captions from other sources, and any caption already using the new name in
-place. It also leaves the SRT alone when another video has taken the old name.
+place. It also leaves the SRT alone when a new file, such as a better version of
+the video, has taken the old name.
 
-This relies on filesystem events, so it covers renames made while the sidecar
-is running. Moves between two watched roots are treated as a removal and a new
-file.
+Several videos can be renamed one after another, for example when episode numbers
+shift. If two videos swap names, their SRTs keep their names.
+
+At startup, and when missing media returns, the worker checks that each video with
+a generated SRT is still where it was. If one is not, it searches the watched roots
+once for a file with the same inode, size, and modification time, so it also finds
+videos that were renamed while the sidecar was stopped. It cannot find a video that
+was copied to another filesystem or that has several hard links in the watched
+roots.

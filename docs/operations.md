@@ -59,9 +59,18 @@ current image and Compose files. The last Compose file must set the sidecar's
    the container. It finishes when the sidecar is healthy.
 3. To return to the earlier image, run `bash rollout.sh rollback`.
 
-Keep the bundle directory while its revision is deployed, because the running
-container uses the Compose file written there. Keep the previous one too for
-rollback. Run `bash rollout.sh status` to check the sidecar later. Use
+The rollout sets the image in the last Compose file when that file is in the
+project directory. If the file is in an earlier bundle instead, the rollout
+moves its settings to an override file beside the main one, such as
+`docker-compose.override.yml`. Compose loads that file automatically, so a plain
+`docker compose up -d` in the project directory keeps the deployed sidecar.
+
+If an override file already exists or you can't write to the project directory,
+`check` says so and the image stays in the bundle's
+`compose.stash-automation.yml`. Then keep the bundle directory while its
+revision is deployed, and include that file in every Compose command.
+
+Keep the bundle directory for as long as you might want to roll back. Run `bash rollout.sh status` to check the sidecar later. Use
 `bash rollout.sh subtitles` and `bash rollout.sh directories` to run the
 maintenance commands described below.
 
