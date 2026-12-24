@@ -45,6 +45,7 @@ jobs:
             --security-opt no-new-privileges \
             --user 10001:10001 \
             --mount "type=bind,source=$GITHUB_WORKSPACE/tests,target=/app/tests,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/plugin,target=/app/plugin,readonly" \
             --entrypoint python \
             stash-automation-sidecar:ci -m unittest discover -s tests -v
 

@@ -1,0 +1,130 @@
+"""Pass a fixed set of read-only requests from Stash's interface to the sidecar.
+
+Stash runs this script for each request, with JSON on standard input. The Stash API key
+proves the request to the sidecar and never leaves this script.
+"""
+
+import json
+import ssl
+import sys
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+
+PLUGIN_ID = 'stash-automation'
+DEFAULT_ADDRESS = 'http://stash-automation:9998'
+API_VERSION = 1
+PAGE = 50
+MAX_FILES = 20
+TIMEOUT = 10
+CONFIGURATION = 'query($ids: [ID!]) { configuration { general { apiKey } plugins(include: $ids) } }'
+
+
+class Problem(Exception):
+    def __init__(self, code, detail=''):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def request_path(args):
+    """Build the sidecar path here, so that the browser cannot choose one."""
+    operation = args.get('operation')
+    if operation == 'status':
+        return '/v1/status'
+    if operation == 'jobs':
+        state, offset = args.get('state'), args.get('offset', 0)
+        if isinstance(state, str) and state.replace('_', '').isalpha() and type(offset) is int and offset >= 0:
+            return '/v1/jobs?' + urlencode({'state': state, 'limit': PAGE, 'offset': offset})
+    if operation == 'files':
+        ids = args.get('ids')
+        if isinstance(ids, list) and 0 < len(ids) <= MAX_FILES and all(
+                isinstance(value, str) and value.isascii() and value.isdigit() for value in ids):
+            return '/v1/files?' + urlencode([('id', value) for value in ids])
+    raise Problem('bad_request')
+
+
+def stash_settings(connection):
+    """Read the API key and the sidecar address through the session Stash gave this plugin."""
+    host = connection.get('Host') or ''
+    if host in ('', '0.0.0.0', '::'):
+        host = 'localhost'
+    elif ':' in host:
+        host = f'[{host}]'
+    cookie = connection.get('SessionCookie') or {}
+    # Stash can use its own certificate, and this request goes back to the Stash that started the script.
+    context = ssl._create_unverified_context()
+    opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=context))
+    try:
+        request = Request(
+            f"{connection.get('Scheme') or 'http'}://{host}:{connection.get('Port')}/graphql",
+            json.dumps({'query': CONFIGURATION, 'variables': {'ids': [PLUGIN_ID]}}).encode(),
+            {'Content-Type': 'application/json', 'Cookie': f"{cookie.get('Name')}={cookie.get('Value')}"},
+        )
+        with opener.open(request, timeout=TIMEOUT) as response:
+            configuration = json.load(response)['data']['configuration']
+        key = configuration['general']['apiKey']
+        settings = (configuration.get('plugins') or {}).get(PLUGIN_ID) or {}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Problem('stash_error', type(error).__name__) from None
+    if not key:
+        raise Problem('no_api_key')
+    return key, str(settings.get('address') or '').strip().rstrip('/') or DEFAULT_ADDRESS
+
+
+def error_code(error):
+    try:
+        return json.load(error)['error']
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+
+
+def ask_sidecar(address, path, key):
+    try:
+        url = urlsplit(address)
+        valid = url.scheme in ('http', 'https') and url.hostname
+    except ValueError:
+        valid = False
+    if not valid:
+        raise Problem('unreachable', f'{address} is not a valid address')
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(Request(address + path, headers={'ApiKey': key}), timeout=TIMEOUT) as response:
+            data = json.load(response)
+    except HTTPError as error:
+        code = error_code(error)
+        if error.code == 401 or code == 'no_api_key':
+            raise Problem('rejected', code) from None
+        if error.code == 404:
+            raise Problem('mismatch', 'The sidecar does not know this request') from None
+        raise Problem('sidecar_error', f'HTTP {error.code} {code}'.strip()) from None
+    except OSError as error:
+        raise Problem('unreachable', f'{address}: {getattr(error, "reason", error)}') from None
+    except ValueError:
+        raise Problem('sidecar_error', 'The answer was not valid JSON') from None
+    if not isinstance(data, dict):
+        raise Problem('sidecar_error', 'The answer was not a JSON object')
+    if data.get('api', API_VERSION) != API_VERSION:
+        raise Problem('mismatch', f"The sidecar uses API version {data['api']}")
+    return data
+
+
+def main():
+    try:
+        request = json.load(sys.stdin)
+        path = request_path(request.get('args') or {})
+        key, address = stash_settings(request['server_connection'])
+        result = {'ok': True, 'data': ask_sidecar(address, path, key)}
+    except Problem as problem:
+        result = {'ok': False, 'error': problem.code, 'detail': problem.detail}
+    print(json.dumps({'output': result}))
+
+
+if __name__ == '__main__':
+    main()
