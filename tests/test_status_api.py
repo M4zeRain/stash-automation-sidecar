@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import socket
 import sqlite3
+import struct
+import threading
 import time
 from tempfile import TemporaryDirectory
 import unittest
@@ -117,6 +119,18 @@ class StatusApiTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(self.request('/v1/status')[0], 200)
+
+    def test_clients_that_hang_up_are_not_logged(self):
+        release = threading.Event()
+        with (patch.object(status_api.subtitle_status, 'overview', side_effect=lambda *_: release.wait(5) and {}),
+              self.assertNoLogs('stash-automation.api')):
+            client = socket.create_connection(('127.0.0.1', self.server.server_port), 5)
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+            client.sendall(f'GET /v1/status HTTP/1.1\r\nApiKey: {KEY}\r\n\r\n'.encode())
+            time.sleep(0.2)
+            client.close()  # Resets the connection before the answer is ready.
+            release.set()
+            time.sleep(0.3)
 
     def test_a_thread_that_cannot_start_is_logged(self):
         with (patch.object(status_api.threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")),

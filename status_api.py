@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -49,19 +50,23 @@ def whole_number(query, name, default, low, high):
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
-            self.authorize()
-            url = urlsplit(self.path)
-            route = {'/v1/status': self.get_status, '/v1/jobs': self.get_jobs, '/v1/files': self.get_files}.get(url.path)
-            if route is None:
-                raise RequestError(404, 'not_found')
-            with read_only(self.server.db_path) as db:
-                db.execute('BEGIN')  # Answer from one moment in the queue.
-                self.reply(200, dict(route(db, parse_qs(url.query)), enabled=self.server.info['subtitles_enabled']))
+            status, body = 200, self.answer()
         except RequestError as error:
-            self.reply(error.status, {'error': error.code})
+            status, body = error.status, {'error': error.code}
         except (OSError, sqlite3.Error):
             log.exception('Could not answer an API request')
-            self.reply(503, {'error': 'unavailable'})
+            status, body = 503, {'error': 'unavailable'}
+        self.reply(status, body)
+
+    def answer(self):
+        self.authorize()
+        url = urlsplit(self.path)
+        route = {'/v1/status': self.get_status, '/v1/jobs': self.get_jobs, '/v1/files': self.get_files}.get(url.path)
+        if route is None:
+            raise RequestError(404, 'not_found')
+        with read_only(self.server.db_path) as db:
+            db.execute('BEGIN')  # Answer from one moment in the queue.
+            return dict(route(db, parse_qs(url.query)), enabled=self.server.info['subtitles_enabled'])
 
     def refuse(self):
         self.reply(405, {'error': 'method_not_allowed'})
@@ -146,6 +151,8 @@ class Server(ThreadingHTTPServer):
             self.places.release()
 
     def handle_error(self, request, client_address):
+        if isinstance(sys.exception(), ConnectionError):
+            return  # The client hung up.
         log.warning('An API request failed', exc_info=True)
 
 
