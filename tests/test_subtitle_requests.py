@@ -294,6 +294,50 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
         self.assertFalse((self.root / 'renamed.en.srt').exists())
         self.assertEqual((self.job()[4], self.rows()), ('caption_removed', []))
 
+    def test_a_permanent_file_error_ends_the_request(self):
+        self.add_finished()
+        for action in ('remove', 'regenerate'):
+            with self.subTest(action):
+                self.add(action)
+                with (patch.object(subtitle_regenerate.os, 'unlink', side_effect=PermissionError('fixture')),
+                      self.assertLogs(level='WARNING') as logs):
+                    self.worker.run_once()
+                self.assertIn('fixture', logs.output[0])
+                self.assertEqual(self.record()['request'], dict(action=action, reason='failed', waits_for=None))
+                self.assertTrue(self.caption().exists())
+                self.assertEqual(self.record()['actions'], ['remove', 'regenerate'])
+
+    def test_a_renamed_video_that_is_not_scheduled_does_not_wait(self):
+        self.add_finished()
+        self.add('remove')
+        with self.db:
+            self.db.execute("UPDATE subtitle_jobs SET status='pending'")
+            self.db.execute("UPDATE settings SET value='0' WHERE key='subtitle_backfill'")
+        self.worker.run_once()
+        self.assertEqual(self.record()['request']['reason'], 'not_finished')
+
+    def test_a_caption_that_is_being_renamed_stays_owned(self):
+        video = self.add_finished()
+        for action in ('remove', 'restore'):  # Leaves a saved copy of the current caption.
+            self.add(action)
+            self.worker.run_once()
+        self.add('remove')
+        renamed = video.with_name('renamed.mkv')
+        self.worker.moves = subtitle_moves.MoveLog(3600)
+        for source, target in ((video, renamed), (self.caption(), self.root / 'renamed.en.srt')):
+            source.rename(target)
+            self.worker.moves.note(str(source), str(target))
+        video.write_bytes(b'another video with the old name')
+        self.assertEqual(self.record()['request']['waits_for'], 'worker')
+        self.worker.run_once()
+        self.assertEqual(self.rows(), [('1', 'remove', None)])
+        self.add('cancel')
+        self.assertEqual(self.add('remove'), 'caption_edited_or_missing')
+        self.worker.moves.settle_seconds = 0
+        self.worker.follow_moves()
+        self.assertEqual(self.db.execute('SELECT caption_path FROM subtitle_outputs').fetchall(),
+                         [(str(self.root / 'renamed.en.srt'),)])
+
     def test_files_offer_nothing_when_changes_are_off(self):
         self.add_finished()
         record, = subtitle_status.files(self.db, self.media, ['1'])

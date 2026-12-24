@@ -51,15 +51,15 @@ def present(fd, output):
     return Path(output.caption_path).name in os.listdir(fd)
 
 
-def removable(db, fd, file_id, output):
-    """The caption is unedited, or an interrupted change has saved a copy and deleted the file already."""
+def removable(db, fd, file_id, output, *, requested):
+    """The caption is unedited, or an interrupted request has saved a copy and deleted the file already."""
     if present(fd, output):
         return subtitle_files.owned(fd, Path(output.caption_path).name, output)
-    return db.execute('SELECT 1 FROM subtitle_saved WHERE file_id=? AND digest=?',
+    return requested and db.execute('SELECT 1 FROM subtitle_saved WHERE file_id=? AND digest=?',
                       (file_id, output.digest)).fetchone() is not None
 
 
-def regenerate_target(db, fd, policy, file_id, video):
+def regenerate_target(db, fd, policy, file_id, video, *, requested=False):
     signature = subtitle_files.signature(fd, video.name)
     if signature is None:
         return 'media_unavailable', None
@@ -67,7 +67,7 @@ def regenerate_target(db, fd, policy, file_id, video):
     if output is None:
         return 'no_generated_caption', None
     caption = Path(output.caption_path)
-    if not removable(db, fd, file_id, output):
+    if not removable(db, fd, file_id, output, requested=requested):
         return 'caption_edited_or_missing', None
     # Any caption that satisfies the worker would stop it from generating a new one.
     if policy is None:
@@ -195,12 +195,14 @@ def regenerate(db, media, policy, file_id, *, apply=False, requested_at=None):
     video = Path(path)
     try:
         with media.directory(video.parent) as fd:
-            result, target = regenerate_target(db, fd, policy, file_id, video)
+            result, target = regenerate_target(db, fd, policy, file_id, video, requested=requested_at is not None)
             if target is None or not apply:
                 return result
             save_current(db, fd, file_id, target)
             remove_caption(db, media, fd, file_id, target, 'regenerate', requested_at)
     except OSError:
+        if requested_at is not None:
+            raise  # The worker decides whether to wait or to give up.
         return 'media_unavailable'
     return 'queued'
 
@@ -222,7 +224,7 @@ def remove(db, media, file_id, *, little_speech=None, apply=False, requested_at=
             output = generated_output(db, video)
             if output is None:
                 return 'no_generated_caption'
-            if not removable(db, fd, file_id, output):
+            if not removable(db, fd, file_id, output, requested=requested_at is not None):
                 return 'caption_edited_or_missing'
             if little_speech is not None:
                 # An embedded track was extracted rather than transcribed, so it was not invented.
@@ -237,6 +239,8 @@ def remove(db, media, file_id, *, little_speech=None, apply=False, requested_at=
             remove_caption(db, media, fd, file_id, target, 'remove', requested_at,
                            skip_reason='caption_removed' if little_speech is None else 'little_speech')
     except OSError:
+        if requested_at is not None:
+            raise  # The worker decides whether to wait or to give up.
         return 'media_unavailable'
     except (subgen_client.SubgenError, subprocess.SubprocessError, ValueError):
         return 'not_measured'
@@ -274,6 +278,8 @@ def restore(db, media, file_id, *, apply=False, requested_at=None):
     except CaptionInTheWay:
         return 'other_caption_present'
     except OSError:
+        if requested_at is not None:
+            raise  # The worker decides whether to wait or to give up.
         return 'media_unavailable'
     return 'staged'
 

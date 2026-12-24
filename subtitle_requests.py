@@ -32,8 +32,15 @@ def rediscovered(db, file_id):
     """A renamed video is queued again until the worker finds its caption. Until then nothing can be removed."""
     return db.execute('''
         SELECT 1 FROM subtitle_jobs JOIN subtitle_outputs ON video_path=path AND published=1
-        WHERE file_id=? AND listed=1 AND status='pending' LIMIT 1
+        WHERE file_id=? AND listed=1 AND status='pending' AND (backfill=0
+            OR EXISTS (SELECT 1 FROM settings WHERE key='subtitle_backfill' AND value='1')) LIMIT 1
     ''', (file_id,)).fetchone() is not None
+
+
+def moving(db, file_id, moves):
+    """A rename that has not settled yet can make a caption look deleted."""
+    row = db.execute('SELECT path FROM subtitle_jobs WHERE file_id=?', (file_id,)).fetchone()
+    return moves is not None and row is not None and moves.affects(row[0])
 
 
 def paused(db, file_id):
@@ -98,7 +105,7 @@ def finish(db, file_id, action, requested_at, *, now, result):
         ''', (now, result, file_id, action, requested_at))
 
 
-def run(db, media, policy, *, now):
+def run(db, media, policy, *, now, moves=None):
     """Carry out the waiting requests. A change ends its own request in the same transaction."""
     changed = False
     rows = db.execute('SELECT file_id, action, requested_at, finished_at FROM subtitle_requests ORDER BY requested_at')
@@ -109,12 +116,18 @@ def run(db, media, policy, *, now):
                     db.execute('DELETE FROM subtitle_requests WHERE file_id=? AND finished_at=?', (file_id, finished_at))
             continue
         if (held(db, file_id, action) or being_processed(db, file_id)
-                or (action != 'restore' and rediscovered(db, file_id))):
+                or (action != 'restore' and rediscovered(db, file_id)) or moving(db, file_id, moves)):
             continue
         try:
             result = attempt(db, media, policy, file_id, action, apply=True, requested_at=requested_at)
         except subtitle_regenerate.RequestWithdrawn:
             continue
+        except OSError as exc:
+            # Wait for missing media. Any other file error would only repeat.
+            result = attempt(db, media, policy, file_id, action)
+            if result == ELIGIBLE:
+                log.warning('Subtitle request failed: %s for file %s: %s', action, file_id, exc)
+                result = 'failed'
         except Exception:
             log.exception('Subtitle request failed: %s for file %s', action, file_id)
             result = 'failed'

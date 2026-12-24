@@ -131,7 +131,7 @@ class Worker:
             if recovered:
                 log.info('Recovered %d abandoned subtitle claims', recovered)
         now = time.time()
-        if subtitle_requests.run(self.db, self.media, self.config.caption_policy, now=now):
+        if subtitle_requests.run(self.db, self.media, self.config.caption_policy, now=now, moves=self.moves):
             self.publish_staged()
         hold = self.db.execute("SELECT value FROM settings WHERE key='subtitle_subgen_hold_until'").fetchone()
         if self.config.caption_policy is None and hold and float(hold[0]) > now:
