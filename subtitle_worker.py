@@ -155,7 +155,7 @@ class Worker:
         except (MissingMedia, FileNotFoundError) as exc:
             self.defer(job, str(exc), MISSING_RECHECK_SECONDS)
         except (Deferred, subtitle_files.MediaUnavailable) as exc:
-            self.defer(job, str(exc))
+            self.defer(job, str(exc), RESOURCE_RECHECK_SECONDS)
         except subgen_client.SubtitleSkipped as exc:
             subtitle_queue.settle(self.db, job, now=time.time(), status='skipped',
                                   error=str(exc), skip_reason=exc.reason)
@@ -176,7 +176,7 @@ class Worker:
         if self.stop.is_set():
             raise Deferred('subtitle worker stopping')
 
-    def defer(self, job, reason, delay=RESOURCE_RECHECK_SECONDS):
+    def defer(self, job, reason, delay):
         now = time.time()
         subtitle_queue.settle(self.db, job, now=now, status='pending',
                               retry_at=now + delay, error=reason, count_attempt=False)
