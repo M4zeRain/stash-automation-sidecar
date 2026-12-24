@@ -113,6 +113,28 @@ def report_jobs(db, *, status, language, backfill_only, scene_ids=False):
         print(json.dumps(record))
 
 
+def check_languages(db, **selection):
+    import requests
+
+    from automation import MEDIA_SENTINEL, ROOTS
+    import subgen_client
+    from subtitle_files import Media
+    import subtitle_language
+    from subtitle_worker import Config
+
+    config = Config.from_env()
+    subtitle_language.require_idle(db)
+    with requests.Session() as http:
+        http.trust_env = False
+        admission = subgen_client.Admission(http, config.meminfo, config.pressure, config.llama_props,
+                                            config.sleeping_gib, config.loaded_gib, config.full_avg60)
+        subgen = subgen_client.Subgen(http, config.url, config.asr_timeout)
+        for record in subtitle_language.check_finished(
+            db, Media(ROOTS, MEDIA_SENTINEL), admission, subgen, config.max_duration, **selection,
+        ):
+            print(json.dumps(record), flush=True)
+
+
 def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -133,11 +155,20 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     requeue.add_argument('--backfill-only', action='store_true')
     requeue.add_argument('--apply', action='store_true')
     requeue.add_argument('--backup', type=Path, help='optional path for the pre-change backup')
+    check = actions.add_parser('check-language', help='sample finished videos again without changing anything')
+    check.add_argument('--language', type=str.lower, help='match a stored detected language code')
+    check.add_argument('--file-id', action='append', default=[])
+    check.add_argument('--limit', type=int, help='check at most this many videos')
     audit = actions.add_parser('audit-embedded', help='inspect listed historical skips for extractable tracks')
     audit.add_argument('--file-id', action='append', default=[])
     args = parser.parse_args(argv)
     if args.action == 'jobs' and not (args.status or args.language):
         jobs.error('provide --status or --language')
+    if args.action == 'check-language':
+        if not (args.language or args.file_id):
+            check.error('provide --language or --file-id')
+        if args.limit is not None and args.limit < 1:
+            check.error('--limit must be at least 1')
     if args.action == 'requeue':
         if not (args.status or args.reason or args.file_id):
             requeue.error('provide --status, --reason, or --file-id')
@@ -167,6 +198,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                     print(f'Dry run. {len(rows)} jobs eligible for requeue.')
                 for file_id, status in rows:
                     print(f'file_id={file_id} previous_status={status}')
+                return
+            if args.action == 'check-language':
+                check_languages(db, language=args.language, file_ids=args.file_id, limit=args.limit)
                 return
             if args.action == 'audit-embedded':
                 from automation import MEDIA_SENTINEL, ROOTS

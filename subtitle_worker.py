@@ -15,6 +15,7 @@ import requests
 
 import subgen_client
 import subtitle_files
+import subtitle_language
 import subtitle_moves
 import subtitle_queue
 from subtitle_tracks import CaptionPolicy, embedded_tracks, language_code, switch
@@ -77,17 +78,6 @@ class Config:
             configured_cleanup_mode(),
             CaptionPolicy.from_env() if switch('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED') else None,
         )
-
-
-def sample_starts(duration, attempt):
-    """Choose up to three 30-second samples that do not overlap, starting elsewhere on each retry."""
-    first = (0.1, 0.5, 0)[(attempt - 1) % 3]
-    starts = []
-    for fraction in (first, 0.5, 0.8, 0.1):
-        start = max(0, min(duration - 30, duration * fraction))
-        if len(starts) < 3 and all(abs(start - other) >= 30 for other in starts):
-            starts.append(start)
-    return starts
 
 
 class Deferred(RuntimeError):
@@ -290,10 +280,11 @@ class Worker:
         Whisper can report an unrelated language for music or silence, and Subgen does not return its confidence.
         """
         heard = []
-        for index, start in enumerate(sample_starts(duration, job.attempts)):
+        for index, start in enumerate(subtitle_language.sample_starts(duration, job.attempts)):
             sample = scratch / f'sample-{index}.wav'
             self.renew(job, subgen_client.EXTRACT_TIMEOUT + subgen_client.DETECT_TIMEOUT)
-            subgen_client.extract(source, sample, track, start=start, duration=30)
+            subgen_client.extract(source, sample, track, start=start,
+                                  duration=subtitle_language.SAMPLE_SECONDS)
             self.check_source(video, fd, initial)
             self.check_admission()
             try:
@@ -304,9 +295,8 @@ class Worker:
                 if not heard:
                     raise
                 continue
-            confirmed = language in heard or (not heard and language == 'en')
             heard.append(language)
-            if confirmed:
+            if heard == ['en'] or subtitle_language.agreed(heard):
                 break
         else:
             language = heard[0]

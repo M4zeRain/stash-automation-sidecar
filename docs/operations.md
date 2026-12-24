@@ -201,6 +201,24 @@ using FFprobe and the configured caption preferences.
 docker compose exec -T stash-automation python -m subtitle_maintenance audit-embedded
 ```
 
+## Recheck spoken languages
+
+`check-language` samples finished videos again and reports what Subgen hears.
+It does not change jobs or captions. Pause all subtitle work and wait for the
+active job to finish first.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance pause all
+docker compose exec -T stash-automation python -m subtitle_maintenance check-language --language nn --limit 5
+docker compose exec -T stash-automation python -m subtitle_maintenance resume
+```
+
+Each line shows a file ID, the recorded language, and the language heard in
+each sample. `result` is the first language heard twice. When no two samples
+agree, `agreed` is `false` and `result` is the first language heard. This is
+often a sign of noise, music, or little speech. The last line counts the
+results. Select videos with `--language` or `--file-id`.
+
 ## Troubleshooting
 
 - Check `docker compose logs --tail 100 stash-automation` for the
