@@ -90,6 +90,7 @@ EMPTY_DIRECTORY_CLEANUP = os.getenv('AUTOMATION_EMPTY_DIRECTORY_CLEANUP', '0') =
 DIRECTORY_REPORTS_ENABLED = os.getenv('AUTOMATION_DIRECTORY_REPORTS', '0') == '1'
 SUBTITLES_ENABLED = os.getenv('AUTOMATION_SUBTITLES', '0') == '1'
 SUBTITLE_BACKFILL = os.getenv('AUTOMATION_SUBTITLE_BACKFILL', '0') == '1'
+SUBTITLE_EXTRACTION = os.getenv('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED', '0').strip().lower() in ('1', 'true')
 ROOTS = parse_media_roots(os.getenv('AUTOMATION_MEDIA_ROOTS', '/media/library'))
 MEDIA_SENTINEL = Path(os.getenv('AUTOMATION_MEDIA_SENTINEL', str(ROOTS[0] / '.stash-automation-volume-ok')))
 LOCAL_TZ = ZoneInfo(os.getenv('AUTOMATION_TZ', 'UTC'))
@@ -269,7 +270,8 @@ def reconcile(db):
 
     if subtitle_discovery:
         try:
-            subtitle_queue.discover(db, scenes, ROOTS, now=time.time(), backfill=SUBTITLE_BACKFILL)
+            subtitle_queue.discover(db, scenes, ROOTS, now=time.time(), backfill=SUBTITLE_BACKFILL,
+                                    several_languages=SUBTITLE_EXTRACTION)
         except Exception:
             log.exception('Subtitle discovery failed; Stash jobs can still proceed')
 
@@ -625,6 +627,8 @@ def advance(db):
             return
         except OSError:
             return
+        with db:  # A change during the submission sets it again.
+            db.execute('UPDATE tasks SET dirty=0 WHERE id=?', (rowid,))
         try:
             jobid = gql(SCAN, {'input': {'paths': [target], **CAPTION_SCAN_OPTIONS}})['metadataScan']
         except (RuntimeError, ValueError, requests.RequestException) as exc:

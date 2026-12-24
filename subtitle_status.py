@@ -127,10 +127,13 @@ def files(db, media, file_ids, *, manage=False, policy=None):
         if row is None:
             records.append(dict(file_id=file_id, state='not_monitored'))
             continue
+        record = job_record(row, caption_dates(db, [row[1]]))
+        if record['state'] == 'finished' and subtitle_requests.being_processed(db, file_id):
+            record['state'] = 'running'  # A restored caption is about to be published.
         saved = db.execute('SELECT 1 FROM subtitle_saved WHERE file_id=? LIMIT 1', (file_id,)).fetchone()
         request = subtitle_requests.current(db, media, policy, file_id, time.time()) if manage else None
         waiting = request is not None and request['reason'] is None
         actions = subtitle_requests.available(db, media, policy, file_id) if manage and not waiting else []
-        records.append(dict(job_record(row, caption_dates(db, [row[1]])), captions=list(captions(db, media, row[1])),
+        records.append(dict(record, captions=list(captions(db, media, row[1])),
                             saved_copy=saved is not None, actions=actions, request=request))
     return records

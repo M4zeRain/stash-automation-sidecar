@@ -26,7 +26,11 @@ def attempt(db, media, policy, file_id, action, **options):
 
 
 def being_processed(db, file_id):
-    return db.execute("SELECT 1 FROM subtitle_jobs WHERE file_id=? AND status='running'", (file_id,)).fetchone() is not None
+    """The video has a running job, or a caption that has not been published yet."""
+    return db.execute('''
+        SELECT 1 FROM subtitle_jobs WHERE file_id=? AND (status='running'
+            OR EXISTS (SELECT 1 FROM subtitle_outputs WHERE video_path=path AND published=0))
+    ''', (file_id,)).fetchone() is not None
 
 
 def rediscovered(db, file_id):
@@ -39,9 +43,12 @@ def rediscovered(db, file_id):
 
 
 def moving(db, file_id, moves):
-    """A rename that has not settled yet can make a caption look deleted."""
+    """Until a rename settles, the caption is still recorded under the video's old path.
+
+    The job can have either path, because Stash knows the new one at once if it did the renaming.
+    """
     row = db.execute('SELECT path FROM subtitle_jobs WHERE file_id=?', (file_id,)).fetchone()
-    return moves is not None and row is not None and moves.affects(row[0])
+    return moves is not None and row is not None and moves.involves(row[0])
 
 
 def paused(db, file_id):

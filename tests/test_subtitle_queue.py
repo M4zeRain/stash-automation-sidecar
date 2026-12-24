@@ -36,9 +36,9 @@ class SubtitleQueueTests(unittest.TestCase):
             'size': size,
         }
 
-    def discover(self, *videos, now=BASELINE, backfill=False):
+    def discover(self, *videos, now=BASELINE, backfill=False, **options):
         scenes = [{'files': [video]} for video in videos]
-        subtitle_queue.discover(self.db, scenes, (self.root,), now=now, backfill=backfill)
+        subtitle_queue.discover(self.db, scenes, (self.root,), now=now, backfill=backfill, **options)
 
     def claim(self, now=BASELINE):
         return subtitle_queue.claim(self.db, now=now, lease_seconds=60)
@@ -229,6 +229,12 @@ class SubtitleQueueTests(unittest.TestCase):
         follow(second)
         self.discover(self.video('1', 1, path=second))
         self.assertEqual(job(), (str(second), 'finished'))
+        # With several languages, one from elsewhere can have been left behind.
+        follow(third)
+        self.discover(self.video('1', 1, path=third), several_languages=True)
+        self.assertEqual(job(), (str(third), 'pending'))
+        follow(second)
+        self.discover(self.video('1', 1, path=second))
         follow(second)
         self.discover(self.video('1', 1, path=third))
         self.assertEqual(job(), (str(third), 'pending'))

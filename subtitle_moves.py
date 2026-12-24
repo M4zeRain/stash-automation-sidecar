@@ -39,6 +39,11 @@ class MoveLog:
     def affects(self, path):
         return destination(path, self.snapshot())[1] is not None
 
+    def involves(self, path):
+        """Whether a remembered rename starts or ends at this path or a folder above it."""
+        return any(path == end or path.startswith(end + os.sep)
+                   for _, *ends in self.snapshot() for end in ends)
+
 
 def destination(path, entries):
     """Replay renames in order and return the final path and its last move time."""

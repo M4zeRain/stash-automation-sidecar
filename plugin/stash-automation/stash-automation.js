@@ -379,12 +379,16 @@
       declined.current = false;
     }, [confirming]);
     const actions = record.actions || [];
+    const possible = actions.includes("regenerate");
+    React.useEffect(() => {
+      if (!possible) setConfirming(false);
+    }, [possible]);
     const waiting = record.request && !record.request.reason;
     const button = (label, onClick, more) =>
       h(Button, { key: label, size: "sm", variant: "secondary", disabled: busy, onClick, "aria-label": `${label}: ${name}`, ...more }, label);
 
     if (waiting) return h("div", { className: "stash-automation-actions" }, button("Cancel", () => act("cancel")));
-    if (confirming && actions.includes("regenerate")) {
+    if (confirming && possible) {
       const id = `stash-automation-question-${record.file_id}`;
       return h("div", { ref: question, tabIndex: -1, className: "stash-automation-confirm", role: "group", "aria-labelledby": id },
         h("p", { id }, "Make a new subtitle? The video has none until it is ready. Newer videos in the queue go first, so an older ",
@@ -402,7 +406,7 @@
     if (!actions.length) return null;
     return h("div", { className: "stash-automation-actions" },
       actions.includes("remove") && button("Remove", () => act("remove")),
-      actions.includes("regenerate") && button("Regenerate", () => setConfirming(true), { ref: regenerate }),
+      possible && button("Regenerate", () => setConfirming(true), { ref: regenerate }),
       actions.includes("restore") && button(actions.includes("remove") ? "Use previous" : "Restore", () => act("restore")));
   }
 
@@ -411,6 +415,13 @@
     const [problem, setProblem] = React.useState(null);
     const [before, setBefore] = React.useState(null);
     const result = React.useRef(null);
+    const used = React.useRef(null);
+    // A refresh can remove the button that has the focus.
+    React.useEffect(() => {
+      if (!used.current || used.current.isConnected) return;
+      used.current = null;
+      if (document.activeElement === document.body) result.current?.focus({ preventScroll: true });
+    });
     let lines;
     if (record?.captions?.length) lines = record.captions.map(describeCaption);
     else if (!enabled) lines = ["Subtitles are turned off in Stash Automation"];
@@ -424,15 +435,19 @@
       result.current?.focus(); // The button that was used disappears.
       const failure = await update(file.id, action);
       setBusy(false);
-      if (!failure && action !== "cancel") setBefore(playable(record));
+      if (!failure && action !== "cancel") setBefore((first) => first ?? playable(record));
       setProblem(failure && (failure.error === "refused"
         ? describeRequest({ action, reason: failure.detail }) : ERRORS[failure.error] || failure.detail || failure.error));
     }
 
-    const settled = record && !record.request && ["finished", "skipped"].includes(record.state);
+    const settled = record && !record.request && ["finished", "skipped", "failed"].includes(record.state);
     const changed = before !== null && before !== playable(record);
 
-    return h("li", null,
+    const noteFocus = (event) => {
+      used.current = event.target;
+    };
+
+    return h("li", { onFocus: noteFocus },
       h("div", { className: "stash-automation-name", title: file.path }, fileName(file.path)),
       h("div", { ref: result, tabIndex: -1, className: "stash-automation-result", "aria-live": "polite" },
         lines.map((line, index) => h("div", { key: index }, line)),

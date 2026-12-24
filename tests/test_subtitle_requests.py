@@ -3,6 +3,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import subtitle_files
 import subtitle_moves
 import subtitle_queue
 import subtitle_regenerate
@@ -454,6 +455,88 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
         self.worker.follow_moves()
         self.assertEqual(self.db.execute('SELECT caption_path FROM subtitle_outputs').fetchall(),
                          [(str(self.root / 'renamed.en.srt'),)])
+
+    def rename_in_stash(self, source, target):
+        """Stash can list the new path before the worker lets the subtitle follow."""
+        source.rename(target)
+        self.worker.moves = subtitle_moves.MoveLog(3600)
+        self.worker.moves.note(str(source), str(target))
+        with self.db:
+            self.db.execute("UPDATE subtitle_jobs SET path=?, status='pending'", (str(target),))
+
+    def check_restore_after_a_rename(self, *, expected):
+        """The restore must wait until the current subtitle has followed the video."""
+        with self.hold_jobs():
+            self.worker.run_once()
+        self.assertEqual(self.caption().read_bytes(), NEW)
+        self.assertEqual(self.rows(), [('1', 'restore', None)])
+        self.worker.moves.settle_seconds = 0
+        self.worker.run_once()
+        self.worker.run_once()
+        self.assertEqual((self.root / 'renamed.en.srt').read_bytes(), expected)
+        self.assertEqual(self.record()['actions'], ['remove', 'regenerate', 'restore'])
+
+    def test_a_restore_requested_before_a_rename_keeps_a_copy(self):
+        self.prepare_swap()
+        self.assertIsNone(self.add('restore'))
+        self.rename_in_stash(self.root / 'private-fixture-1.mkv', self.root / 'renamed.mkv')
+        self.check_restore_after_a_rename(expected=OLD)
+
+    def test_a_restore_requested_during_a_rename_keeps_the_current_subtitle(self):
+        self.prepare_swap()
+        self.rename_in_stash(self.root / 'private-fixture-1.mkv', self.root / 'renamed.mkv')
+        self.assertIsNone(self.add('restore'))
+        self.check_restore_after_a_rename(expected=NEW)
+
+    def test_a_removal_waits_for_a_folder_renamed_in_stash(self):
+        self.add_finished()
+        self.add('remove')
+        folder = self.root / 'folder'
+        self.rename_in_stash(self.root / 'private-fixture-1.mkv', self.root / 'renamed.mkv')
+        self.worker.moves = subtitle_moves.MoveLog(3600)
+        self.worker.moves.note(str(self.root / 'old'), str(folder), directory=True)
+        with self.db:
+            self.db.execute('UPDATE subtitle_jobs SET path=?', (str(folder / 'video.mkv'),))
+        with self.hold_jobs():
+            self.worker.run_once()
+        self.assertEqual(self.rows(), [('1', 'remove', None)])
+
+    def test_a_restored_subtitle_that_is_not_published_yet_is_in_progress(self):
+        self.add_finished()
+        self.add('remove')
+        self.worker.run_once()
+        self.add('restore')
+        with patch.object(self.worker, 'publish_staged'), self.hold_jobs():
+            self.worker.run_once()
+        self.assertEqual((self.record()['state'], self.record()['actions']), ('running', []))
+        self.assertEqual(self.add('restore'), 'being_processed')
+        self.worker.run_once()
+        self.assertEqual((self.record()['state'], self.record()['actions']), ('finished', ['remove', 'regenerate']))
+        self.assertEqual(self.caption().read_bytes(), OLD)
+
+    def test_a_subtitle_in_another_language_does_not_block_a_restore(self):
+        video = self.add_finished()
+        with self.media.directory(self.root) as fd:
+            other = subtitle_files.stage(self.db, self.media, fd, video, subtitle_files.signature(fd, video.name),
+                                         b'fr', language='fr')
+        self.assertTrue(subtitle_files.publish(self.db, self.media, other))
+        (self.root / 'private-fixture-1.1080p.mkv').write_bytes(b'another version')
+        self.add('remove')
+        self.worker.run_once()
+        self.assertEqual(self.record()['actions'], ['restore'])
+        self.add('restore')
+        self.worker.run_once()
+        self.assertEqual(self.caption().read_bytes(), OLD)
+
+    def test_a_subtitle_of_another_video_blocks_a_restore(self):
+        self.add_finished()
+        self.add('remove')
+        self.worker.run_once()
+        (self.root / 'private-fixture-1.en.mkv').write_bytes(b'another video')
+        self.caption().write_bytes(b'its own subtitle')
+        self.assertEqual(self.record()['actions'], [])
+        self.assertEqual(self.add('restore'), 'other_caption_present')
+        self.assertEqual(self.job()[4], 'caption_removed')
 
     def test_files_offer_nothing_when_changes_are_off(self):
         self.add_finished()

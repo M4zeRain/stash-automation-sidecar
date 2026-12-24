@@ -130,10 +130,11 @@ def ambiguous_video_stem(fd, video):
     )
 
 
-def caption_blocked(fd, video, caption, language, *, ignore=None):
+def caption_blocked(fd, video, caption, language, *, ignore=None, shared_name=False):
+    """With shared_name, a similarly named video beside this one does not matter."""
     if language is None:
         return existing_caption(fd, video, ignore=ignore)
-    if sidecar_language(video, caption.name) != language or ambiguous_video_stem(fd, video):
+    if sidecar_language(video, caption.name) != language or (not shared_name and ambiguous_video_stem(fd, video)):
         return True
     return any(name.casefold() == caption.name.casefold() or sidecar_language(video, name) == language
                for name in os.listdir(fd) if name != ignore)
@@ -162,12 +163,12 @@ def same_output(actual, output):
     return stat.S_ISREG(actual.st_mode) and str(actual.st_dev) == output.device and str(actual.st_ino) == output.inode
 
 
-def prepare(media, fd, video, expected_signature, payload, *, language=None, ignore=None):
-    """Describe a caption that can be staged now, or return None. The caller can ignore one it will remove."""
+def prepare(media, fd, video, expected_signature, payload, *, language=None, **options):
+    """Describe a caption that can be staged now, or return None. The options are for caption_blocked()."""
     media.check_directory(video.parent, fd)
     target = caption_path(video, language)
     if (signature(fd, video.name) != expected_signature
-            or caption_blocked(fd, video, target, language, ignore=ignore)):
+            or caption_blocked(fd, video, target, language, **options)):
         return None
     staging_name = f'.stash-subtitle-{uuid4().hex}.tmp'
     return Output(str(target), str(video), expected_signature, staging_name, '', '', '', sha256(payload).hexdigest(),
@@ -227,15 +228,19 @@ def publish(db, media, output):
     caption = Path(output.caption_path)
     with media.directory(video.parent) as fd:
         published = owned(fd, caption.name, output)
-        if (not published and signature(fd, video.name) == output.signature
-                and not caption_blocked(fd, video, caption, output.caption_language)):
+
+        def possible():
+            # Whether a similar video name matters was decided before staging.
+            return (signature(fd, video.name) == output.signature
+                    and not caption_blocked(fd, video, caption, output.caption_language, shared_name=True))
+
+        if not published and possible():
             media.check_directory(video.parent, fd)
             if not owned(fd, output.staging_name, output):
                 output = materialize(db, fd, output)
             media.check_directory(video.parent, fd)
             try:
-                if (signature(fd, video.name) == output.signature
-                        and not caption_blocked(fd, video, caption, output.caption_language)):
+                if possible():
                     os.link(output.staging_name, caption.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError:
                 pass

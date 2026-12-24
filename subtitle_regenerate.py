@@ -80,11 +80,6 @@ def regenerate_target(db, fd, policy, file_id, video, *, requested=False):
     return ELIGIBLE, Target(video, signature, output)
 
 
-def restored_language(fd, video):
-    """A similarly named video does not block the worker's default check, so it must not block a restore either."""
-    return None if subtitle_files.ambiguous_video_stem(fd, video) else 'en'
-
-
 def restore_target(db, fd, file_id, video):
     signature = subtitle_files.signature(fd, video.name)
     if signature is None:
@@ -101,8 +96,9 @@ def restore_target(db, fd, file_id, video):
     payload, identity = saved
     if identity != video_identity(signature):
         return 'video_changed', None
-    if subtitle_files.caption_blocked(fd, video, caption, restored_language(fd, video),
-                                      ignore=caption.name if output else None):
+    # The caption was made for this video, so a similarly named one beside it does not matter.
+    if subtitle_files.caption_blocked(fd, video, caption, 'en', ignore=caption.name if output else None,
+                                      shared_name=True):
         return 'other_caption_present', None
     return ELIGIBLE, Target(video, signature, output, payload)
 
@@ -278,7 +274,7 @@ def restore(db, media, file_id, *, apply=False, requested_at=None):
                     raise subtitle_files.MediaUnavailable('The video changed')
                 # Check everything before the current caption is removed.
                 output = subtitle_files.prepare(
-                    media, fd, video, target.signature, target.payload, language=restored_language(fd, video),
+                    media, fd, video, target.signature, target.payload, language='en', shared_name=True,
                     ignore=Path(target.output.caption_path).name if target.output else None)
                 if output is None:
                     raise CaptionInTheWay
