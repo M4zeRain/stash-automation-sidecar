@@ -66,14 +66,16 @@ class SubtitleLanguageTests(unittest.TestCase):
         self.add_job('5', 'en')
         self.add_job('6', 'nn', listed=0)
         self.add_job('7', 'nn', status='pending')
-        self.subgen.detect.side_effect = ['nn', 'en', 'en', 'nn', 'nn', 'nn', 'nn', 'es', 'en', 'en', 'nn', 'nn']
+        self.subgen.detect.side_effect = [
+            'nn', 'en', 'en', *['nn'] * 6, 'nn', 'es', 'en', 'nn', 'nn', 'nn', 'en', 'nn', 'en',
+        ]
         before = self.state()
         *files, summary = self.check('--language', 'nn')
         self.assertEqual([(row['file_id'], row['samples'], row['result'], row['agreed']) for row in files], [
-            ('1', ['nn', 'en', 'en'], 'en', True), ('2', ['nn', 'nn', 'nn'], 'nn', True),
-            ('3', ['nn', 'es', 'en'], 'nn', False), ('4', ['en', 'nn', 'nn'], 'nn', True),
+            ('1', ['nn', 'en', 'en'], 'en', True), ('2', ['nn'] * 6, 'nn', False),
+            ('3', ['nn', 'es', 'en', 'nn', 'nn', 'nn'], 'es', False), ('4', ['en', 'nn', 'en'], 'en', True),
         ])
-        self.assertEqual(summary, {'summary': {'checked': 4, 'same': 2, 'different': 1, 'unclear': 1, 'errors': 0}})
+        self.assertEqual(summary, {'summary': {'checked': 4, 'same': 0, 'different': 2, 'unclear': 2, 'errors': 0}})
         self.assertEqual(self.state(), before)
 
     def test_needs_all_subtitle_work_paused_and_idle(self):
@@ -113,7 +115,7 @@ class SubtitleLanguageTests(unittest.TestCase):
         self.add_job('2', 'nn')
         self.add_job('3', 'nn')
         undetected = subgen_client.SubgenError('und')
-        self.subgen.detect.side_effect = [undetected, 'en', 'en', undetected, undetected, undetected]
+        self.subgen.detect.side_effect = [undetected, 'en', 'en', *[undetected] * 6]
         missing, partial, silent, summary = self.check('--language', 'nn')
         self.assertIn('error', missing)
         self.assertEqual((partial['samples'], partial['result']), ([None, 'en', 'en'], 'en'))
@@ -130,17 +132,22 @@ class SubtitleLanguageTests(unittest.TestCase):
 
     def test_waits_for_memory_and_gives_up_after_the_limit(self):
         self.add_job('1', 'nn')
-        self.subgen.detect.return_value = 'nn'
+        self.subgen.detect.return_value = 'en'
         with patch.object(subtitle_language, 'time') as clock:
             clock.time.return_value = time.time()
             clock.monotonic.side_effect = [0, 15]
             self.admission.deferred.side_effect = ['low memory', None, None, None]
-            self.assertEqual(self.check('--language', 'nn')[-1]['summary']['same'], 1)
+            self.assertEqual(self.check('--language', 'nn')[-1]['summary']['different'], 1)
             clock.monotonic.side_effect = [0, 601]
             self.admission.deferred.side_effect = None
             self.admission.deferred.return_value = 'low memory'
             with self.assertRaisesRegex(SystemExit, 'low memory'):
                 self.check('--language', 'nn')
+
+    def test_result_matches_the_worker_when_english_is_heard_first(self):
+        self.add_job('1', 'en')
+        self.subgen.detect.side_effect = ['en', 'es', 'es']
+        self.assertEqual(self.check('--language', 'en')[0]['result'], 'en')
 
     def test_selection_by_file_and_limit(self):
         for file_id in '123':

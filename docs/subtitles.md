@@ -32,10 +32,14 @@ New skips record a reason such as an existing caption, missing audio, or
 no usable subtitle cues. Older skips may have no recorded reason.
 
 The sidecar detects the spoken language from a 30-second sample. It accepts
-English straight away. It confirms any other language with up to two samples
-from other parts of the video, because music or silence can be mistaken for an
-unrelated language. The first language heard twice is used. If no two samples
-agree, or the video is too short for more samples, the first result is used.
+English straight away. It confirms any other language with up to five more
+samples from other parts of the video, and uses the first language heard twice.
+
+Whisper often reports Norwegian Nynorsk (`nn`) for noise or silence. Languages
+in `AUTOMATION_SUBTITLE_NOISE_LANGUAGES` are ignored when another language is
+heard. If no two samples agree, the first language outside that list is used,
+or the first result if there is none. Set the option to an empty value if your
+library contains Nynorsk speech.
 
 Before submitting work, the sidecar checks host `MemAvailable` and memory PSI
 `full avg60`. When llama.cpp's private `GET /props` route confirms a loaded
@@ -100,6 +104,7 @@ path remain in use. Local development with extraction needs FFmpeg and the
 | `AUTOMATION_SUBTITLE_RAM_LOADED_GIB` | `8` | Minimum available RAM when llama.cpp is confirmed loaded. |
 | `AUTOMATION_SUBTITLE_MAX_MEMORY_PSI` | `2` | Defer when memory PSI `full avg60` exceeds this percentage. |
 | `AUTOMATION_SUBTITLE_ASR_TIMEOUT_SECONDS` | `18060` | Read timeout for Subgen inference. |
+| `AUTOMATION_SUBTITLE_NOISE_LANGUAGES` | `nn` | Comma-separated language codes to treat as noise when another language is heard. |
 | `AUTOMATION_SUBTITLE_MAX_DURATION_SECONDS` | `14400` | Maximum video duration for automatic subtitles. |
 
 ## Generated subtitle cleanup

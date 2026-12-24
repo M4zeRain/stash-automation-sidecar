@@ -214,9 +214,9 @@ docker compose exec -T stash-automation python -m subtitle_maintenance resume
 ```
 
 Each line shows a file ID, the recorded language, and the language heard in
-each sample. `result` is the first language heard twice. When no two samples
-agree, `agreed` is `false` and `result` is the first language heard. This is
-often a sign of noise, music, or little speech. The last line counts the
+each sample. `result` is the language the subtitle worker would choose from
+those samples. When no two samples agree on a language, `agreed` is `false`.
+This is often a sign of noise, music, or little speech. The last line counts the
 results. Select videos with `--language` or `--file-id`.
 
 ## Troubleshooting

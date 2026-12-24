@@ -489,8 +489,8 @@ class WorkerTests(unittest.TestCase):
     def long_video(self):
         if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
             self.skipTest('the development environment does not have FFmpeg')
-        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=size=32x32:rate=1:duration=150',
-                        '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=16000:duration=150',
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=size=32x32:rate=1:duration=300',
+                        '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=16000:duration=300',
                         '-c:v', 'mpeg4', '-threads', '1', '-c:a', 'pcm_s16le', str(self.video)], check=True, capture_output=True, timeout=30)
         self.discover()
 
@@ -500,9 +500,11 @@ class WorkerTests(unittest.TestCase):
             (['en'], 'en'),
             (['es', 'es'], 'es'),
             (['nn', 'en', 'en'], 'en'),
-            (['nn', 'es', 'nn'], 'nn'),
-            (['nn', 'en', 'es'], 'nn'),
-            (['nn', subgen_client.SubgenError('und'), 'en'], 'nn'),
+            (['nn', 'nn', 'nn', 'es', 'nn', 'es'], 'es'),
+            (['nn', 'nn', 'en', 'nn', 'nn', 'nn'], 'en'),
+            (['nn', 'nn', 'nn', 'nn', 'nn', 'nn'], 'nn'),
+            (['es', 'fr', 'de', 'it', 'pt', 'ru'], 'es'),
+            (['nn', subgen_client.SubgenError('und'), 'en', 'en'], 'en'),
         ):
             with self.subTest(heard=heard):
                 self.caption.unlink(missing_ok=True)
@@ -517,12 +519,26 @@ class WorkerTests(unittest.TestCase):
 
     def test_language_samples_come_from_separate_parts_of_the_video(self):
         self.long_video()
-        self.subgen.detect.side_effect = ['nn', 'es', 'en']
+        self.subgen.detect.side_effect = ['nn'] * 6
         with patch.object(subgen_client, 'extract', wraps=subgen_client.extract) as extract:
             self.worker.run_once()
         starts = [call.kwargs['start'] for call in extract.call_args_list if 'start' in call.kwargs]
-        self.assertEqual(len(starts), 3)
+        self.assertEqual(len(starts), 6)
         self.assertTrue(all(abs(a - b) >= 30 for i, a in enumerate(starts) for b in starts[:i]))
+
+    def test_noise_languages_can_be_turned_off_or_changed(self):
+        for setting, expected in ((None, {'nn'}), ('', set()), (' NN, haw ', {'nn', 'haw'})):
+            environment = {} if setting is None else {'AUTOMATION_SUBTITLE_NOISE_LANGUAGES': setting}
+            with self.subTest(setting=setting), patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(subtitle_worker.Config.from_env().noise_languages, expected)
+        with patch.dict(os.environ, {'AUTOMATION_SUBTITLE_NOISE_LANGUAGES': 'norwegian'}):
+            with self.assertRaisesRegex(ValueError, 'AUTOMATION_SUBTITLE_NOISE_LANGUAGES'):
+                subtitle_worker.Config.from_env()
+        self.worker.config = replace(self.config, noise_languages=frozenset())
+        self.long_video()
+        self.subgen.detect.side_effect = ['nn', 'en', 'nn']
+        self.worker.run_once()
+        self.assertEqual(self.job(), ('finished', 1, 'nn'))
 
     def test_timeout_while_confirming_language_holds_subgen_requests(self):
         self.long_video()
