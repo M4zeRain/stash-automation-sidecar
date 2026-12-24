@@ -11,10 +11,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 import automation
+import subgen_client
 import subtitle_files
 import subtitle_maintenance
 import subtitle_queue
 import subtitle_regenerate
+import subtitle_speech
 import subtitle_worker
 
 
@@ -276,6 +278,77 @@ class RegenerateTests(unittest.TestCase):
         self.assertIn('file_id=2 staged', output)
         self.worker.run_once()
         self.assertEqual([self.caption(file_id).read_bytes() for file_id in ('1', '2')], [OLD, OLD])
+
+    def remove(self, *args):
+        return self.cli('remove-caption', *args)
+
+    def with_speech(self, longest):
+        """Report the given longest speech stretch for each video, in seconds."""
+        def measure(media, video, max_duration):
+            return dict(duration_seconds=60, speech_seconds=1, confident_seconds=0,
+                        longest_seconds=longest[video.stem.rpartition('-')[2]])
+        return patch.object(subtitle_speech, 'measure_video', side_effect=measure)
+
+    def test_remove_by_file_id_saves_the_caption_and_rescans(self):
+        self.add_finished('1')
+        self.add_finished('2')
+        self.assertIn('file_id=1 eligible', self.remove('--file-id', '1'))
+        self.assertTrue(self.caption('1').exists())
+        self.assertIn('file_id=1 removed', self.remove('--file-id', '1', '--apply'))
+        self.assertFalse(self.caption('1').exists())
+        self.assertTrue(self.caption('2').exists())
+        self.assertEqual(self.job('1'), ('skipped', 2, 'nn', None, 'caption_removed'))
+        self.assertEqual(self.db.execute('SELECT kind, target, status FROM tasks').fetchall(),
+                         [('caption_scan', str(self.root), 'pending')])
+        self.assertEqual(len(self.backups()), 1)
+        self.assertIn('file_id=1 staged', self.restore('--apply'))
+        self.worker.run_once()
+        self.assertEqual(self.caption('1').read_bytes(), OLD)
+        self.assertEqual(self.job('1')[0], 'finished')
+
+    def test_remove_never_touches_an_edited_caption(self):
+        self.add_finished()
+        self.caption().write_bytes(OLD + b'edit')
+        self.assertIn('file_id=1 caption_edited_or_missing', self.remove('--file-id', '1', '--apply'))
+        self.assertEqual(self.caption().read_bytes(), OLD + b'edit')
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertFalse(self.backups())
+
+    def test_remove_little_speech_measures_each_video_once(self):
+        for file_id in '1234':
+            self.add_finished(file_id)
+        self.add_finished('5', status='failed')
+        with self.db:
+            self.db.execute("UPDATE subtitle_jobs SET language=NULL WHERE file_id='4'")
+        with self.with_speech({'1': 0.4, '2': 0.5, '3': 0, '4': 0}) as measure:
+            preview = self.remove('--little-speech')
+            self.assertEqual(measure.call_count, 3)
+            measure.reset_mock()
+            applied = self.remove('--little-speech', '--apply')
+            self.assertEqual(measure.call_count, 3)
+        for file_id, result in (('1', 'eligible'), ('2', 'has_speech'), ('3', 'eligible'), ('4', 'not_transcribed')):
+            self.assertIn(f'file_id={file_id} {result}', preview)
+            self.assertIn(f'file_id={file_id} {result}'.replace('eligible', 'removed'), applied)
+        self.assertNotIn('file_id=5', preview)
+        self.assertEqual([self.caption(file_id).exists() for file_id in '1234'], [False, True, False, True])
+        self.assertEqual(self.job('1')[4], 'little_speech')
+
+    def test_remove_little_speech_keeps_a_caption_it_cannot_measure(self):
+        self.add_finished()
+        with patch.object(subtitle_speech, 'measure_video', side_effect=subgen_client.SubgenError('fixture')):
+            self.assertIn('file_id=1 not_measured', self.remove('--little-speech', '--apply'))
+        self.assertTrue(self.caption().exists())
+
+    def test_remove_little_speech_needs_a_cutoff_and_a_selection(self):
+        self.add_finished()
+        with patch.dict('os.environ', {'AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS': '0'}):
+            with self.assertRaisesRegex(SystemExit, 'AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS'):
+                self.remove('--little-speech')
+        with self.assertRaises(SystemExit), patch('sys.stderr', StringIO()):
+            self.remove('--apply')
+        subtitle_queue.set_pause(self.db, 'none')
+        with self.assertRaisesRegex(SystemExit, 'Pause all'):
+            self.remove('--file-id', '1', '--apply')
 
     def test_worker_detects_the_language_again_and_writes_a_new_caption(self):
         if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):

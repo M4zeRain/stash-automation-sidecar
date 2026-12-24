@@ -1,7 +1,7 @@
 """Run the low-priority subtitle queue independently of Stash's dispatcher."""
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 import os
@@ -18,6 +18,7 @@ import subtitle_files
 import subtitle_language
 import subtitle_moves
 import subtitle_queue
+import subtitle_speech
 from subtitle_tracks import CaptionPolicy, embedded_tracks, language_code, switch
 
 
@@ -62,6 +63,7 @@ class Config:
     cleanup_mode: str
     caption_policy: CaptionPolicy | None = None
     noise_languages: frozenset = frozenset({'nn'})
+    min_speech_seconds: float = 0
 
     @classmethod
     def from_env(cls):
@@ -79,7 +81,19 @@ class Config:
             configured_cleanup_mode(),
             CaptionPolicy.from_env() if switch('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED') else None,
             subtitle_language.noise_languages(),
+            number('AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS', 0.5),
         )
+
+
+def with_detector(config):
+    """Turn the speech check off when its detector cannot be loaded."""
+    if config.min_speech_seconds:
+        try:
+            subtitle_speech.detector()
+        except RuntimeError as exc:
+            log.warning('Videos will not be checked for speech: %s', exc)
+            return replace(config, min_speech_seconds=0)
+    return config
 
 
 class Deferred(RuntimeError):
@@ -235,6 +249,7 @@ class Worker:
     def infer(self, job, video, fd, initial, source, metadata, language, *, eligible=None):
         track, duration, offset = subgen_client.select_audio(metadata, self.config.max_duration)
         self.check_admission()
+        self.check_speech(job, video, fd, initial, source, track)
         with TemporaryDirectory(prefix='stash-subtitle-') as scratch:
             scratch = Path(scratch)
             if language is None:
@@ -275,6 +290,19 @@ class Worker:
             if not created and empty_result is not None:
                 raise empty_result
             return created
+
+    def check_speech(self, job, video, fd, initial, source, track):
+        """Skip videos without speech, because Whisper names a language and invents text even for noise."""
+        cutoff = self.config.min_speech_seconds
+        if not cutoff:
+            return
+        self.renew(job, subgen_client.EXTRACT_TIMEOUT)
+        measured = subtitle_speech.measure(source, track, self.config.max_duration)
+        self.check_source(video, fd, initial)
+        if subtitle_speech.little(measured, cutoff):
+            longest = measured['longest_seconds']
+            log.info('Skipped file %s: its longest stretch of speech is %gs', job.file_id, longest)
+            raise subgen_client.SubtitleSkipped(f'longest stretch of speech is {longest:g}s', reason='little_speech')
 
     def detect_language(self, job, video, fd, initial, source, track, duration, scratch):
         """Return the spoken language, confirming anything but English with samples from elsewhere.
@@ -395,7 +423,8 @@ class Worker:
 def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace, on_caption_removed=None, moves=None):
     with (subtitle_queue.worker_slot(db_path) as owner,
           closing(sqlite3.connect(db_path, timeout=30)) as db, requests.Session() as http):
-        log.info('Generated subtitle cleanup mode=%s', config.cleanup_mode)
+        config = with_detector(config)
+        log.info('Generated subtitle cleanup mode=%s minimum_speech=%gs', config.cleanup_mode, config.min_speech_seconds)
         if config.cleanup_mode == 'off':
             with db:
                 db.execute('UPDATE subtitle_outputs SET missing_since=NULL WHERE missing_since IS NOT NULL')

@@ -20,6 +20,8 @@ import directory_reports
 import subgen_client
 import subtitle_files
 import subtitle_queue
+import subtitle_requeue
+import subtitle_speech
 from subtitle_tracks import CaptionPolicy, embedded_tracks
 import subtitle_worker
 
@@ -116,6 +118,60 @@ class WorkerTests(unittest.TestCase):
 
     def use_caption_policy(self, **options):
         self.worker.config = replace(self.config, caption_policy=CaptionPolicy(**options))
+
+    def little_speech(self, longest):
+        self.worker.config = replace(self.worker.config, min_speech_seconds=0.5)
+        return patch.object(subtitle_speech, 'measure', **longest)
+
+    def test_little_speech_is_skipped_before_subgen(self):
+        self.synthetic_video()
+        with self.little_speech({'return_value': {'longest_seconds': 0.4}}):
+            self.worker.run_once()
+        self.assertEqual(self.job()[0], 'skipped')
+        self.assertEqual(self.skip_reason(), 'little_speech')
+        self.subgen.detect.assert_not_called()
+        self.subgen.english.assert_not_called()
+        self.assertFalse(self.caption.exists())
+
+    def test_little_speech_can_be_requeued_after_changing_the_cutoff(self):
+        self.synthetic_video()
+        with self.little_speech({'return_value': {'longest_seconds': 0.4}}):
+            self.worker.run_once()
+        self.assertEqual([row[0] for row in subtitle_requeue.candidates(self.db, reason='little_speech')], ['1'])
+
+    def test_enough_speech_is_transcribed(self):
+        self.synthetic_video()
+        with self.little_speech({'return_value': {'longest_seconds': 0.5}}):
+            self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+        self.assertTrue(self.caption.exists())
+
+    def test_failed_speech_measurement_is_retried_rather_than_skipped(self):
+        self.synthetic_video()
+        with self.little_speech({'side_effect': subprocess.CalledProcessError(1, 'ffmpeg')}):
+            self.worker.run_once()
+        self.assertEqual(self.job()[0], 'pending')
+        self.subgen.detect.assert_not_called()
+
+    def test_speech_check_applies_with_a_caption_policy(self):
+        self.synthetic_video()
+        self.use_caption_policy()
+        with self.little_speech({'return_value': {'longest_seconds': 0}}):
+            self.worker.run_once()
+        self.assertEqual(self.skip_reason(), 'little_speech')
+
+    def test_speech_cutoff_setting(self):
+        for setting, expected in ((None, 0.5), ('0', 0), ('1.5', 1.5)):
+            environment = {} if setting is None else {'AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS': setting}
+            with patch.dict(os.environ, environment):
+                self.assertEqual(subtitle_worker.Config.from_env().min_speech_seconds, expected)
+
+    def test_missing_detector_turns_the_speech_check_off(self):
+        config = replace(self.config, min_speech_seconds=0.5)
+        self.assertEqual(subtitle_worker.with_detector(config), config)
+        with patch.object(subtitle_speech, 'detector', side_effect=RuntimeError('fixture')):
+            with self.assertLogs('stash-automation.subtitles', 'WARNING'):
+                self.assertEqual(subtitle_worker.with_detector(config).min_speech_seconds, 0)
 
     def test_worker_extracts_audio_and_publishes_without_altering_video(self):
         self.synthetic_video()

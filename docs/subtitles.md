@@ -31,6 +31,16 @@ Queue state and retries persist in SQLite.
 New skips record a reason such as an existing caption, missing audio, or
 no usable subtitle cues. Older skips may have no recorded reason.
 
+Before it contacts Subgen, the sidecar measures speech with a small detector on
+the CPU. Whisper names a language and can invent text even for noise, so a video
+whose longest unbroken stretch of speech is under
+`AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS` is skipped with the reason
+`little_speech`. The default of half a second is deliberately low, to avoid
+skipping quiet dialogue. Set it to `0` to turn the check off. The detector is
+installed only on x86_64. On other platforms the check is off, and the log says
+so. See [Measure speech](operations.md#measure-speech) to try it on finished
+videos.
+
 The sidecar detects the spoken language from a 30-second sample. It accepts
 English straight away. It confirms any other language with up to five more
 samples from other parts of the video, and uses the first language heard twice.
@@ -105,6 +115,7 @@ path remain in use. Local development with extraction needs FFmpeg and the
 | `AUTOMATION_SUBTITLE_MAX_MEMORY_PSI` | `2` | Defer when memory PSI `full avg60` exceeds this percentage. |
 | `AUTOMATION_SUBTITLE_ASR_TIMEOUT_SECONDS` | `18060` | Read timeout for Subgen inference. |
 | `AUTOMATION_SUBTITLE_NOISE_LANGUAGES` | `nn` | Comma-separated language codes to treat as noise when another language is heard. |
+| `AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS` | `0.5` | Skip videos whose longest unbroken stretch of speech is shorter. `0` turns the check off. |
 | `AUTOMATION_SUBTITLE_MAX_DURATION_SECONDS` | `14400` | Maximum video duration for automatic subtitles. |
 
 ## Generated subtitle cleanup

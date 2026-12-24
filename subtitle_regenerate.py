@@ -1,4 +1,4 @@
-"""Replace selected generated captions and restore the copies they replaced.
+"""Replace or remove selected generated captions, and restore the saved copies.
 
 The old caption is committed to the state database before its file is removed.
 Captions that were edited or came from elsewhere are never touched.
@@ -7,8 +7,11 @@ Captions that were edited or came from elsewhere are never touched.
 from hashlib import sha256
 import os
 from pathlib import Path
+import subprocess
 from typing import NamedTuple
 
+from automation import queue
+import subgen_client
 import subtitle_files
 from subtitle_requeue import backup_state, require_quiet
 
@@ -98,8 +101,8 @@ def read_caption(fd, output):
     return payload
 
 
-def remove_caption(db, media, fd, file_id, target):
-    """Remove a saved caption and return its job to the queue."""
+def remove_caption(db, media, fd, file_id, target, *, skip_reason=None):
+    """Remove a saved caption, then queue its job again or record why it stays without one."""
     output = target.output
     name = Path(output.caption_path).name
     with db:
@@ -107,11 +110,19 @@ def remove_caption(db, media, fd, file_id, target):
         require_quiet(db, staged=False)
         removed = db.execute('DELETE FROM subtitle_outputs WHERE caption_path=? AND staging_name=? AND published=1',
                              (output.caption_path, output.staging_name))
-        reset = db.execute('''
-            UPDATE subtitle_jobs SET status='pending', attempts=0, retry_at=0, lease_until=0, claim_token=NULL,
-                claim_owner=NULL, inference_pending=0, skip_reason=NULL, last_error=NULL, language=NULL
-            WHERE file_id=? AND path=? AND listed=1
-        ''', (file_id, str(target.video)))
+        if skip_reason is None:
+            reset = db.execute('''
+                UPDATE subtitle_jobs SET status='pending', attempts=0, retry_at=0, lease_until=0, claim_token=NULL,
+                    claim_owner=NULL, inference_pending=0, skip_reason=NULL, last_error=NULL, language=NULL
+                WHERE file_id=? AND path=? AND listed=1
+            ''', (file_id, str(target.video)))
+        else:
+            reset = db.execute('''
+                UPDATE subtitle_jobs SET status='skipped', skip_reason=?, last_error=NULL
+                WHERE file_id=? AND path=? AND listed=1 AND status='finished'
+            ''', (skip_reason, file_id, str(target.video)))
+            # Stash drops a missing caption when it scans the folder.
+            queue(db, 'caption_scan', str(target.video.parent), commit=False)
         media.check_directory(target.video.parent, fd)
         if not (removed.rowcount and reset.rowcount and subtitle_files.owned(fd, name, output)):
             raise subtitle_files.MediaUnavailable('Generated caption or its video changed')
@@ -139,6 +150,44 @@ def regenerate(db, media, policy, file_id, *, apply=False):
     except OSError:
         return 'media_unavailable'
     return 'queued'
+
+
+def remove(db, media, file_id, *, little_speech=None, apply=False):
+    """Remove a generated caption. little_speech(video, signature) can limit this to videos without speech."""
+    job = listed_job(db, file_id)
+    if job is None:
+        return 'not_listed'
+    path, status, _ = job
+    if status != 'finished':
+        return 'not_finished'
+    video = Path(path)
+    try:
+        with media.directory(video.parent) as fd:
+            signature = subtitle_files.signature(fd, video.name)
+            if signature is None:
+                return 'media_unavailable'
+            output = generated_output(db, video)
+            if output is None:
+                return 'no_generated_caption'
+            if not subtitle_files.owned(fd, Path(output.caption_path).name, output):
+                return 'caption_edited_or_missing'
+            if little_speech is not None:
+                # An embedded track was extracted rather than transcribed, so it was not invented.
+                if db.execute('SELECT language FROM subtitle_jobs WHERE file_id=?', (file_id,)).fetchone() == (None,):
+                    return 'not_transcribed'
+                if not little_speech(video, signature):
+                    return 'has_speech'
+            if not apply:
+                return ELIGIBLE
+            target = Target(video, signature, output)
+            save(db, file_id, read_caption(fd, output), signature)
+            remove_caption(db, media, fd, file_id, target,
+                           skip_reason='caption_removed' if little_speech is None else 'little_speech')
+    except OSError:
+        return 'media_unavailable'
+    except (subgen_client.SubgenError, subprocess.SubprocessError, ValueError):
+        return 'not_measured'
+    return 'removed'
 
 
 def restore(db, media, file_id, *, apply=False):

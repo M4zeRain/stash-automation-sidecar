@@ -242,7 +242,8 @@ check fewer. Each line reports:
 | `duration_seconds` | Length of the audio track that the subtitle worker would use. |
 | `speech_seconds` | Total time that the detector scored as speech. |
 | `confident_seconds` | The part of that time with a high score. |
-| `longest_seconds` | The longest unbroken stretch of speech. |
+| `longest_seconds` | The longest unbroken stretch of speech, to a tenth of a second. |
+| `little_speech` | Whether that stretch is under `AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS`. New videos like this are skipped. |
 
 The last line adds the audio checked, elapsed time, CPU time and peak memory. In
 a development test, one hour of 720p video took about 13 seconds and 135 MiB.
@@ -301,6 +302,39 @@ running the command again swaps the two. Restore never replaces an edited or
 external caption. It also refuses with `video_changed` when the video's content
 changed after the caption was saved, and with `no_saved_caption` when there is
 nothing to restore.
+
+## Remove invented subtitles
+
+`remove-caption` removes captions that the sidecar generated and does not make
+new ones. Like `regenerate`, it previews unless you add `--apply`, never touches
+an edited or external caption, and needs all subtitle work paused to apply. It
+backs up SQLite and saves each caption first, so `restore-caption` can put it
+back.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance remove-caption --little-speech
+docker compose exec -T stash-automation python -m subtitle_maintenance remove-caption --file-id 123
+```
+
+`--little-speech` measures each finished video and selects those under
+`AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS`. This decodes the audio of every video
+and can take a while in a large library. Add `--file-id` to limit it to certain
+videos. With `--file-id` alone, the caption is removed whatever the video
+contains.
+
+Besides the reasons listed for `regenerate`, a video can be refused with:
+
+| Reason | Meaning |
+| --- | --- |
+| `has_speech` | The video is not under the cutoff. |
+| `not_transcribed` | No spoken language is recorded, so the caption may come from an embedded track. |
+| `not_measured` | The audio could not be decoded. |
+
+The job becomes `skipped` with the reason `little_speech` or `caption_removed`,
+and Stash scans the folder to drop the caption. If you later rename the video,
+the sidecar treats it as new. It then skips it again only if it is under the
+cutoff. To make a caption again, use `requeue` with `--file-id`. A video under
+the cutoff is skipped again unless you lower the cutoff first.
 
 ## Troubleshooting
 

@@ -1,17 +1,21 @@
 from contextlib import closing, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import automation
 import subgen_client
+import subtitle_files
 import subtitle_maintenance
 import subtitle_speech
+import subtitle_worker
 
 
 WORDS = 'The quick brown fox jumps over the lazy dog. Please call me tomorrow morning about the meeting.'
@@ -73,11 +77,33 @@ class SubtitleSpeechTests(unittest.TestCase):
         for row in (noise, silence):
             self.assertEqual((row['speech_seconds'], row['longest_seconds']), (0, 0))
             self.assertAlmostEqual(row['duration_seconds'], 20, delta=0.5)
+        self.assertEqual([row['little_speech'] for row in (speech, noise, silence)], [False, True, True])
+        self.assertEqual(summary['summary']['little_speech'], 2)
         self.assertEqual(summary['summary']['checked'], 3)
         self.assertEqual(summary['summary']['errors'], 0)
         self.assertLessEqual({'audio_seconds', 'elapsed_seconds', 'cpu_seconds', 'peak_memory_mib'},
                              summary['summary'].keys())
         self.assertEqual(list(self.db.iterdump()), before)
+
+    @unittest.skipUnless(has_flite(), 'FFmpeg cannot synthesize speech here')
+    def test_worker_transcribes_speech_and_skips_noise(self):
+        videos = [self.add_job('1', f"flite=text='{WORDS}':voice=slt,adelay=4000,apad", status='pending'),
+                  self.add_job('2', 'anoisesrc=color=pink:amplitude=0.3:r=48000:seed=1', status='pending')]
+        subgen, admission = Mock(), Mock()
+        admission.deferred.return_value = None
+        subgen.detect.return_value = 'en'
+        subgen.english.return_value = b'1\n00:00:05,000 --> 00:00:06,000\nThank you.\n'
+        config = replace(subtitle_worker.Config.from_env(), backfill_interval=0)
+        worker = subtitle_worker.Worker(self.db, subtitle_files.Media((self.root,), self.sentinel), config, admission,
+                                        subgen, Event(), stable_seconds=0, cleanup_grace=300)
+        with self.db:
+            self.db.execute("INSERT INTO settings(key, value) VALUES ('subtitle_backfill', '1')")
+        for _ in videos:
+            worker.run_once()
+        self.assertEqual(self.db.execute('SELECT status, skip_reason FROM subtitle_jobs ORDER BY file_id').fetchall(),
+                         [('finished', None), ('skipped', 'little_speech')])
+        self.assertEqual(subgen.english.call_count, 1)
+        self.assertEqual([video.with_suffix('.en.srt').exists() for video in videos], [True, False])
 
     def test_counts_speech_by_window(self):
         size = subtitle_speech.detector().window_size_samples

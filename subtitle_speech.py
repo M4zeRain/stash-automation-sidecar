@@ -1,4 +1,4 @@
-"""Measure how much speech finished videos contain, without Subgen or any changes."""
+"""Measure how much speech a video contains, without Subgen."""
 
 from pathlib import Path
 import resource
@@ -19,9 +19,14 @@ CONFIDENT = 0.8
 def detector():
     try:
         from silero_vad_lite import SileroVAD
-    except ImportError as exc:
+        return SileroVAD(SAMPLE_RATE)
+    except (ImportError, OSError) as exc:
         raise RuntimeError('The speech detector is only installed on x86_64') from exc
-    return SileroVAD(SAMPLE_RATE)
+
+
+def little(measured, cutoff):
+    """Judge by the longest stretch, because total speech depends on the video's length."""
+    return measured['longest_seconds'] < cutoff
 
 
 def measure(source, track, max_duration):
@@ -70,18 +75,20 @@ def measure_video(media, video, max_duration):
             return measure(source, track, max_duration)
 
 
-def check_finished(db, media, max_duration, **selection):
+def check_finished(db, media, max_duration, cutoff, **selection):
     if not media.available():
         raise ValueError('The media sentinel or watched roots are unavailable')
     detector()
     started = time.monotonic()
-    checked = errors = audio = 0
+    checked = errors = audio = below = 0
     for file_id, path, language in selected_jobs(db, **selection):
         checked += 1
         record = dict(file_id=file_id, recorded=language)
         try:
             record.update(measure_video(media, Path(path), max_duration))
             audio += record['duration_seconds']
+            record['little_speech'] = little(record, cutoff)
+            below += record['little_speech']
         except (OSError, ValueError, subgen_client.SubgenError, subprocess.SubprocessError) as exc:
             # File errors can contain the media path.
             record['error'] = str(exc) if isinstance(exc, subgen_client.SubgenError) else type(exc).__name__
@@ -89,7 +96,8 @@ def check_finished(db, media, max_duration, **selection):
         yield record
     usage = [resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
     yield dict(summary=dict(
-        checked=checked, errors=errors, audio_seconds=round(audio), elapsed_seconds=round(time.monotonic() - started, 1),
+        checked=checked, errors=errors, little_speech=below, audio_seconds=round(audio),
+        elapsed_seconds=round(time.monotonic() - started, 1),
         cpu_seconds=round(sum(use.ru_utime + use.ru_stime for use in usage), 1),
         # Linux reports KiB. The peaks need not coincide, so this is an upper bound for one decoder.
         peak_memory_mib=round(sum(use.ru_maxrss for use in usage) / 1024),
