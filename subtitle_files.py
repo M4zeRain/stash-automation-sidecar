@@ -92,9 +92,9 @@ def source_file(fd, name, expected_signature):
         os.close(source)
 
 
-def existing_caption(fd, video):
+def existing_caption(fd, video, *, ignore=None):
     stem = video.stem.casefold()
-    entries = [Path(name) for name in os.listdir(fd)]
+    entries = [Path(name) for name in os.listdir(fd) if name != ignore]
     longer_stems = {entry.stem.casefold() for entry in entries if entry.suffix.casefold() in VIDEO_EXTENSIONS
                     and entry.stem.casefold().startswith(stem + '.')}
     for candidate in entries:
@@ -106,11 +106,11 @@ def existing_caption(fd, video):
     return False
 
 
-def present_languages(fd, video):
+def present_languages(fd, video, *, ignore=None):
     languages = set()
     for name in os.listdir(fd):
         language = sidecar_language(video, name)
-        if language is None:
+        if language is None or name == ignore:
             continue
         try:
             entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -130,13 +130,13 @@ def ambiguous_video_stem(fd, video):
     )
 
 
-def caption_blocked(fd, video, caption, language):
+def caption_blocked(fd, video, caption, language, *, ignore=None):
     if language is None:
-        return existing_caption(fd, video)
+        return existing_caption(fd, video, ignore=ignore)
     if sidecar_language(video, caption.name) != language or ambiguous_video_stem(fd, video):
         return True
     return any(name.casefold() == caption.name.casefold() or sidecar_language(video, name) == language
-               for name in os.listdir(fd))
+               for name in os.listdir(fd) if name != ignore)
 
 
 def caption_path(video, language):

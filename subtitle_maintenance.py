@@ -1,4 +1,4 @@
-"""Pause, inspect, and selectively requeue subtitle jobs."""
+"""Pause, inspect, and selectively requeue or regenerate subtitles."""
 
 import argparse
 from contextlib import closing
@@ -136,6 +136,27 @@ def check_languages(db, **selection):
             print(json.dumps(record), flush=True)
 
 
+def replace_captions(db, db_path, args):
+    from automation import MEDIA_SENTINEL, ROOTS
+    from subtitle_files import Media
+    import subtitle_regenerate
+    from subtitle_worker import Config
+
+    media = Media(ROOTS, MEDIA_SENTINEL)
+    policy = Config.from_env().caption_policy
+
+    def action(db, file_id, **options):
+        if args.action == 'restore-caption':
+            return subtitle_regenerate.restore(db, media, file_id, **options)
+        return subtitle_regenerate.regenerate(db, media, policy, file_id, **options)
+
+    if not args.apply:
+        print('Dry run. Nothing was changed.')
+    for file_id, result in subtitle_regenerate.run(db, db_path, args.file_id, action,
+                                                   apply=args.apply, destination=args.backup):
+        print(f'file_id={file_id} {result}', flush=True)
+
+
 def main(argv=None, *, db_path=Path('/config/state.db')):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
@@ -160,6 +181,13 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     check.add_argument('--language', type=str.lower, help='match a stored detected language code')
     check.add_argument('--file-id', action='append', default=[])
     check.add_argument('--limit', type=int, help='check at most this many videos')
+    replacing = ('regenerate', 'restore-caption')
+    for name, summary in (('regenerate', 'preview or replace selected generated captions'),
+                          ('restore-caption', 'preview or put back the caption that regenerate replaced')):
+        command = actions.add_parser(name, help=summary)
+        command.add_argument('--file-id', action='append', required=True)
+        command.add_argument('--apply', action='store_true')
+        command.add_argument('--backup', type=Path, help='optional path for the pre-change backup')
     audit = actions.add_parser('audit-embedded', help='inspect listed historical skips for extractable tracks')
     audit.add_argument('--file-id', action='append', default=[])
     args = parser.parse_args(argv)
@@ -175,7 +203,10 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
             requeue.error('provide --status, --reason, or --file-id')
         if args.backup and not args.apply:
             requeue.error('--backup requires --apply')
-    write = args.action in ('pause', 'resume') or (args.action == 'requeue' and args.apply)
+    if args.action in replacing and args.backup and not args.apply:
+        parser.error('--backup requires --apply')
+    write = args.action in ('pause', 'resume') or (
+        args.action in ('requeue', *replacing) and args.apply)
     mode = 'rw' if write else 'ro'
     try:
         with closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode={mode}', uri=True, timeout=5)) as db:
@@ -199,6 +230,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                     print(f'Dry run. {len(rows)} jobs eligible for requeue.')
                 for file_id, status in rows:
                     print(f'file_id={file_id} previous_status={status}')
+                return
+            if args.action in replacing:
+                replace_captions(db, db_path, args)
                 return
             if args.action == 'check-language':
                 check_languages(db, language=args.language, file_ids=args.file_id, limit=args.limit)

@@ -1,0 +1,181 @@
+"""Replace selected generated captions and restore the copies they replaced.
+
+The old caption is committed to the state database before its file is removed.
+Captions that were edited or came from elsewhere are never touched.
+"""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+from typing import NamedTuple
+
+import subtitle_files
+from subtitle_requeue import backup_state, require_quiet
+
+
+ELIGIBLE = 'eligible'
+
+
+class Target(NamedTuple):
+    video: Path
+    signature: str
+    output: subtitle_files.Output | None
+    payload: bytes | None = None
+
+
+def video_identity(signature):
+    """Size and modification time, which stay the same when a video is renamed or moved."""
+    return ':'.join(signature.split(':')[2:4])
+
+
+def generated_output(db, video):
+    row = db.execute(f'''
+        SELECT {subtitle_files.OUTPUT_FIELDS} FROM subtitle_outputs
+        WHERE caption_path=? AND video_path=? AND published=1
+    ''', (str(subtitle_files.caption_path(video, 'en')), str(video))).fetchone()
+    return subtitle_files.Output(*row) if row else None
+
+
+def regenerate_target(db, fd, policy, video):
+    signature = subtitle_files.signature(fd, video.name)
+    if signature is None:
+        return 'media_unavailable', None
+    output = generated_output(db, video)
+    if output is None:
+        return 'no_generated_caption', None
+    caption = Path(output.caption_path)
+    if not subtitle_files.owned(fd, caption.name, output):
+        return 'caption_edited_or_missing', None
+    # Any caption that satisfies the worker would stop it from generating a new one.
+    if policy is None:
+        satisfied = subtitle_files.existing_caption(fd, video, ignore=caption.name)
+    else:
+        satisfied = not policy.missing(subtitle_files.present_languages(fd, video, ignore=caption.name))
+    if satisfied or subtitle_files.caption_blocked(fd, video, caption, 'en', ignore=caption.name):
+        return 'other_caption_present', None
+    return ELIGIBLE, Target(video, signature, output)
+
+
+def restore_target(db, fd, file_id, video):
+    signature = subtitle_files.signature(fd, video.name)
+    if signature is None:
+        return 'media_unavailable', None
+    caption = subtitle_files.caption_path(video, 'en')
+    output = generated_output(db, video)
+    if output is not None and not subtitle_files.owned(fd, caption.name, output):
+        output = None
+    saved = db.execute('''
+        SELECT payload, video_identity FROM subtitle_saved WHERE file_id=? AND digest != ? ORDER BY rowid DESC LIMIT 1
+    ''', (file_id, output.digest if output else '')).fetchone()
+    if saved is None:
+        return 'no_saved_caption', None
+    payload, identity = saved
+    if identity != video_identity(signature):
+        return 'video_changed', None
+    if subtitle_files.caption_blocked(fd, video, caption, 'en', ignore=caption.name if output else None):
+        return 'other_caption_present', None
+    return ELIGIBLE, Target(video, signature, output, payload)
+
+
+def listed_job(db, file_id):
+    return db.execute('SELECT path, status, backfill FROM subtitle_jobs WHERE file_id=? AND listed=1',
+                      (file_id,)).fetchone()
+
+
+def save(db, file_id, payload, signature):
+    """Keep one copy of each distinct caption. Saving it again makes it the newest."""
+    with db:
+        db.execute('INSERT OR REPLACE INTO subtitle_saved(file_id, digest, payload, video_identity) VALUES (?, ?, ?, ?)',
+                   (file_id, sha256(payload).hexdigest(), payload, video_identity(signature)))
+
+
+def read_caption(fd, output):
+    caption = os.open(Path(output.caption_path).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(caption, 'rb') as stream:
+        payload = stream.read(4 * 1024 * 1024 + 1)
+    if sha256(payload).hexdigest() != output.digest:
+        raise subtitle_files.MediaUnavailable('Generated caption changed while it was being saved')
+    return payload
+
+
+def remove_caption(db, media, fd, file_id, target):
+    """Remove a saved caption and return its job to the queue."""
+    output = target.output
+    name = Path(output.caption_path).name
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        require_quiet(db, staged=False)
+        removed = db.execute('DELETE FROM subtitle_outputs WHERE caption_path=? AND staging_name=? AND published=1',
+                             (output.caption_path, output.staging_name))
+        reset = db.execute('''
+            UPDATE subtitle_jobs SET status='pending', attempts=0, retry_at=0, lease_until=0, claim_token=NULL,
+                claim_owner=NULL, inference_pending=0, skip_reason=NULL, last_error=NULL, language=NULL
+            WHERE file_id=? AND path=? AND listed=1
+        ''', (file_id, str(target.video)))
+        media.check_directory(target.video.parent, fd)
+        if not (removed.rowcount and reset.rowcount and subtitle_files.owned(fd, name, output)):
+            raise subtitle_files.MediaUnavailable('Generated caption or its video changed')
+        os.unlink(name, dir_fd=fd)
+        os.fsync(fd)
+
+
+def regenerate(db, media, policy, file_id, *, apply=False):
+    job = listed_job(db, file_id)
+    if job is None:
+        return 'not_listed'
+    path, status, backfill = job
+    if status != 'finished':
+        return 'not_finished'
+    if backfill and db.execute("SELECT value FROM settings WHERE key='subtitle_backfill'").fetchone() != ('1',):
+        return 'backfill_disabled'
+    video = Path(path)
+    try:
+        with media.directory(video.parent) as fd:
+            result, target = regenerate_target(db, fd, policy, video)
+            if target is None or not apply:
+                return result
+            save(db, file_id, read_caption(fd, target.output), target.signature)
+            remove_caption(db, media, fd, file_id, target)
+    except OSError:
+        return 'media_unavailable'
+    return 'queued'
+
+
+def restore(db, media, file_id, *, apply=False):
+    job = listed_job(db, file_id)
+    if job is None:
+        return 'not_listed'
+    video = Path(job[0])
+    try:
+        with media.directory(video.parent) as fd:
+            result, target = restore_target(db, fd, file_id, video)
+            if target is None or not apply:
+                return result
+            if target.output is not None:
+                save(db, file_id, read_caption(fd, target.output), target.signature)
+                # Keep the wanted copy newest, so that repeating an interrupted restore selects it again.
+                save(db, file_id, target.payload, target.signature)
+                remove_caption(db, media, fd, file_id, target)
+            require_quiet(db, staged=False)
+            # The worker publishes staged captions even while paused. Publishing here as well could race with it.
+            if subtitle_files.stage(db, media, fd, video, target.signature, target.payload, language='en') is None:
+                return 'other_caption_present'
+    except OSError:
+        return 'media_unavailable'
+    with db:
+        db.execute('''
+            UPDATE subtitle_jobs SET status='finished', retry_at=0, skip_reason=NULL, last_error=NULL
+            WHERE file_id=? AND path=?
+        ''', (file_id, str(video)))
+    return 'staged'
+
+
+def run(db, db_path, file_ids, action, *, apply=False, destination=None):
+    """Yield each file's result, after a queue backup when a change will be made."""
+    file_ids = tuple(dict.fromkeys(file_ids))
+    if apply:
+        require_quiet(db)
+        if any(action(db, file_id) == ELIGIBLE for file_id in file_ids):
+            print(f'SQLite backup saved to {backup_state(db_path, destination)}', flush=True)
+    for file_id in file_ids:
+        yield file_id, action(db, file_id, apply=apply)

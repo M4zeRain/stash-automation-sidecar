@@ -64,6 +64,15 @@ def backup_state(db_path, destination):
     return destination
 
 
+def require_quiet(db, *, staged=True):
+    if db.execute("SELECT value FROM settings WHERE key='subtitle_pause'").fetchone() != ('all',):
+        raise ValueError('Pause all subtitle work before applying this change')
+    if db.execute("SELECT 1 FROM subtitle_jobs WHERE status='running' LIMIT 1").fetchone():
+        raise ValueError('Wait for the running subtitle claims to settle or recover')
+    if staged and db.execute('SELECT 1 FROM subtitle_outputs WHERE published=0 LIMIT 1').fetchone():
+        raise ValueError('Wait for staged subtitle outputs to recover')
+
+
 def apply_requeue(db, db_path, *, destination=None, **selection):
     if not (selection.get('reason') or selection.get('file_ids') or selection.get('status') == 'failed'):
         raise ValueError('Applying a requeue for skipped jobs requires a reason or file ID')
@@ -72,12 +81,7 @@ def apply_requeue(db, db_path, *, destination=None, **selection):
         rows = candidates(db, **selection)
         if not rows:
             return rows, None
-        if db.execute("SELECT value FROM settings WHERE key='subtitle_pause'").fetchone() != ('all',):
-            raise ValueError('Pause all subtitle work before applying a requeue')
-        if db.execute("SELECT 1 FROM subtitle_jobs WHERE status='running' LIMIT 1").fetchone():
-            raise ValueError('Wait for the running subtitle claims to settle or recover')
-        if db.execute('SELECT 1 FROM subtitle_outputs WHERE published=0 LIMIT 1').fetchone():
-            raise ValueError('Wait for staged subtitle outputs to recover')
+        require_quiet(db)
         backup = backup_state(db_path, destination)
         db.executemany('''
             UPDATE subtitle_jobs SET status='pending', attempts=0, retry_at=0, lease_until=0,
