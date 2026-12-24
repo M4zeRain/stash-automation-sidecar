@@ -26,6 +26,8 @@ from subtitle_tracks import CaptionPolicy, embedded_tracks, language_code, switc
 log = logging.getLogger('stash-automation.subtitles')
 POLL_SECONDS = 15
 RESOURCE_RECHECK_SECONDS = 60
+# Stash can list missing files for a long time. A new path or changed file in Stash ends this wait early.
+MISSING_RECHECK_SECONDS = 600
 AMBIGUOUS_TIMEOUT_RETRY_SECONDS = 18_000
 MAX_ATTEMPTS = 4
 
@@ -101,6 +103,10 @@ class Deferred(RuntimeError):
     pass
 
 
+class MissingMedia(Deferred):
+    pass
+
+
 class Worker:
     def __init__(self, db, media, config, admission, subgen, stop, *, stable_seconds, cleanup_grace,
                  owner=None, on_caption_removed=None, moves=None):
@@ -146,7 +152,9 @@ class Worker:
             return
         try:
             skip_reason = self.process(job)
-        except (Deferred, subtitle_files.MediaUnavailable, FileNotFoundError) as exc:
+        except (MissingMedia, FileNotFoundError) as exc:
+            self.defer(job, str(exc), MISSING_RECHECK_SECONDS)
+        except (Deferred, subtitle_files.MediaUnavailable) as exc:
             self.defer(job, str(exc))
         except subgen_client.SubtitleSkipped as exc:
             subtitle_queue.settle(self.db, job, now=time.time(), status='skipped',
@@ -168,10 +176,10 @@ class Worker:
         if self.stop.is_set():
             raise Deferred('subtitle worker stopping')
 
-    def defer(self, job, reason):
+    def defer(self, job, reason, delay=RESOURCE_RECHECK_SECONDS):
         now = time.time()
         subtitle_queue.settle(self.db, job, now=now, status='pending',
-                              retry_at=now + RESOURCE_RECHECK_SECONDS, error=reason, count_attempt=False)
+                              retry_at=now + delay, error=reason, count_attempt=False)
 
     def retry(self, job, error):
         reason = str(error)[:500]
@@ -193,7 +201,7 @@ class Worker:
         with self.media.directory(video.parent) as fd:
             initial = subtitle_files.signature(fd, video.name)
             if initial is None:
-                raise Deferred('media file is missing')
+                raise MissingMedia('media file is missing')
             stable, language = subtitle_queue.observe(self.db, job, initial, now=time.time(),
                                                        stable_seconds=self.stable_seconds)
             if not stable:
