@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
+from functools import cache
 import json
 from pathlib import Path
 import sqlite3
@@ -142,28 +143,45 @@ def check_speech(db, **selection):
     import subtitle_speech
     from subtitle_worker import Config
 
-    for record in subtitle_speech.check_finished(db, Media(ROOTS, MEDIA_SENTINEL), Config.from_env().max_duration,
-                                                 **selection):
+    config = Config.from_env()
+    for record in subtitle_speech.check_finished(db, Media(ROOTS, MEDIA_SENTINEL), config.max_duration,
+                                                 config.min_speech_seconds, **selection):
         print(json.dumps(record), flush=True)
 
 
 def replace_captions(db, db_path, args):
     from automation import MEDIA_SENTINEL, ROOTS
     from subtitle_files import Media
+    from subtitle_language import selected_jobs
     import subtitle_regenerate
+    import subtitle_speech
     from subtitle_worker import Config
 
     media = Media(ROOTS, MEDIA_SENTINEL)
-    policy = Config.from_env().caption_policy
+    config = Config.from_env()
+    little_speech = None
+    if getattr(args, 'little_speech', False):
+        if not config.min_speech_seconds:
+            raise ValueError('Set AUTOMATION_SUBTITLE_MIN_SPEECH_SECONDS above 0 to select videos by speech')
+        subtitle_speech.detector()
+
+        @cache
+        def little_speech(video, signature):
+            measured = subtitle_speech.measure_video(media, video, config.max_duration)
+            return subtitle_speech.little(measured, config.min_speech_seconds)
+
+    file_ids = args.file_id or [file_id for file_id, *_ in selected_jobs(db)]
 
     def action(db, file_id, **options):
         if args.action == 'restore-caption':
             return subtitle_regenerate.restore(db, media, file_id, **options)
-        return subtitle_regenerate.regenerate(db, media, policy, file_id, **options)
+        if args.action == 'remove-caption':
+            return subtitle_regenerate.remove(db, media, file_id, little_speech=little_speech, **options)
+        return subtitle_regenerate.regenerate(db, media, config.caption_policy, file_id, **options)
 
     if not args.apply:
         print('Dry run. Nothing was changed.')
-    for file_id, result in subtitle_regenerate.run(db, db_path, args.file_id, action,
+    for file_id, result in subtitle_regenerate.run(db, db_path, file_ids, action,
                                                    apply=args.apply, destination=args.backup):
         print(f'file_id={file_id} {result}', flush=True)
 
@@ -197,11 +215,15 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     speech.add_argument('--file-id', action='append', default=[])
     speech.add_argument('--all', action='store_true', help='check every finished video')
     speech.add_argument('--limit', type=int, help='check at most this many videos')
-    replacing = ('regenerate', 'restore-caption')
+    replacing = ('regenerate', 'remove-caption', 'restore-caption')
     for name, summary in (('regenerate', 'preview or replace selected generated captions'),
-                          ('restore-caption', 'preview or put back the caption that regenerate replaced')):
+                          ('remove-caption', 'preview or remove selected generated captions'),
+                          ('restore-caption', 'preview or put back a replaced or removed caption')):
         command = actions.add_parser(name, help=summary)
-        command.add_argument('--file-id', action='append', required=True)
+        command.add_argument('--file-id', action='append', required=name != 'remove-caption')
+        if name == 'remove-caption':
+            command.add_argument('--little-speech', action='store_true',
+                                 help='measure speech and select only videos under the cutoff')
         command.add_argument('--apply', action='store_true')
         command.add_argument('--backup', type=Path, help='optional path for the pre-change backup')
     audit = actions.add_parser('audit-embedded', help='inspect listed historical skips for extractable tracks')
@@ -224,6 +246,8 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
             requeue.error('provide --status, --reason, or --file-id')
         if args.backup and not args.apply:
             requeue.error('--backup requires --apply')
+    if args.action == 'remove-caption' and not (args.file_id or args.little_speech):
+        parser.error('provide --file-id or --little-speech')
     if args.action in replacing and args.backup and not args.apply:
         parser.error('--backup requires --apply')
     write = args.action in ('pause', 'resume') or (
