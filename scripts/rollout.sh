@@ -265,7 +265,7 @@ rollback() {
 }
 
 open_log() {
-  mkdir -p -m 0700 -- "$log_dir"
+  mkdir -p -- "$log_dir"
   # A shared parent such as /var/tmp could hold a directory planted by another user.
   [[ -d "$log_dir" && ! -L "$log_dir" && -O "$log_dir" ]] || fail "$log_dir must be a directory you own."
   log=$log_dir/$(date -u +%Y%m%dT%H%M%SZ)-${revision:0:7}-$1.log
@@ -279,8 +279,7 @@ open_log() {
 
 action=${1:-}
 case "$action" in
-  check | apply | rollback) run=$action ;;
-  status) run=show_status ;;
+  check | apply | rollback | status) ;;
   subtitles) shift; maintenance "$@"; exit ;;
   directories) shift; docker exec "$container" python -m directory_reports "$@"; exit ;;
   *) usage ;;
@@ -291,7 +290,15 @@ revision=$(<REVISION)
 next_image=stash-automation-sidecar:git-${revision:0:7}
 open_log "$action"
 set +e
-(set -e; "$run") 2>&1 | tee -ai "$log"
+(
+  set -e
+  case "$action" in
+    check) check ;;
+    apply) apply ;;
+    rollback) rollback ;;
+    status) show_status ;;
+  esac
+) 2>&1 | tee -ai "$log"
 result=${PIPESTATUS[0]}
 printf 'action=%s exit=%s\n' "$action" "$result" | tee -ai "$log"
 printf 'Log saved to %s\n' "$log"

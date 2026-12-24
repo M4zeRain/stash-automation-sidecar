@@ -144,6 +144,6 @@ echo '== logs are complete and group readable'
 [[ "$(stat -c %a "$work/logs")" == 750 ]]
 for log in "$work"/logs/*.log; do
   [[ "$(stat -c %a "$log")" == 640 ]]
-  tail -n 1 "$log" | grep -Eq '^action=[a-z]+ exit=[01]$'
+  [[ "$(tail -n 1 "$log")" =~ ^action=[a-z]+\ exit=[01]$ ]]
 done
 echo 'Rollout rehearsal passed.'
