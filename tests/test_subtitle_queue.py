@@ -232,7 +232,10 @@ class SubtitleQueueTests(unittest.TestCase):
         # With several languages, one from elsewhere can have been left behind.
         follow(third)
         self.discover(self.video('1', 1, path=third), several_languages=True)
-        self.assertEqual(job(), (str(third), 'pending'))
+        self.assertEqual(job(), (str(third), 'finished'))  # Nothing would check it while backfill is off.
+        follow(second)
+        self.discover(self.video('1', 1, path=second), several_languages=True, backfill=True)
+        self.assertEqual(job(), (str(second), 'pending'))
         follow(second)
         self.discover(self.video('1', 1, path=second))
         follow(second)

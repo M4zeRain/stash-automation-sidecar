@@ -158,6 +158,26 @@ class SubtitleMoveTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b'user caption')
         self.assertTrue(self.caption.exists())
 
+    def test_caption_follows_when_the_video_name_is_shortened(self):
+        """The old caption name can look like a caption of the new video name."""
+        single = self.folder / 'single.1080p.mp4'
+        self.publish(single, b'third fixture')
+        self.move(single, self.folder / 'single.mp4')
+        self.worker.run_once()
+        self.assertEqual((self.folder / 'single.en.srt').read_bytes(), SRT)
+        self.assertFalse((self.folder / 'single.1080p.en.srt').exists())
+
+    def test_caption_with_a_language_follows_beside_a_similar_video(self):
+        """A restored caption has a recorded language."""
+        with self.db:
+            self.db.execute("UPDATE subtitle_outputs SET caption_language='en'")
+        similar = self.folder / 'old.1080p.mp4'
+        similar.write_bytes(b'another version')
+        self.move(similar, self.folder / 'new.1080p.mp4')
+        self.move(self.video, self.folder / 'new.mp4')
+        self.worker.run_once()
+        self.assertEqual(self.tracked(), {str(self.folder / 'new.mp4'): str(self.folder / 'new.en.srt')})
+
     def test_caption_stays_when_another_video_takes_the_old_name(self):
         self.move(self.video, self.folder / 'original.mp4')
         self.video.write_bytes(b'replacement encode')

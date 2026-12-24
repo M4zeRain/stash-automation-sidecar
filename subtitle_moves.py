@@ -98,11 +98,14 @@ def relocate(db, media, output, video, previous, on_caption_removed):
             return True
         if not previous.parent.is_dir():
             return False
+        # The old name can look like a caption of the new video, for example after "video.1080p" became "video".
+        ignore = previous.name if previous.parent == video.parent else None
         with media.directory(previous.parent) as previous_fd:
             # A video now using the old name may be a replacement that needs the caption.
             if (Path(output.video_path).name in os.listdir(previous_fd)
                     or not subtitle_files.owned(previous_fd, previous.name, output)
-                    or subtitle_files.caption_blocked(fd, video, caption, output.caption_language)):
+                    or subtitle_files.caption_blocked(fd, video, caption, output.caption_language,
+                                                      ignore=ignore, shared_name=True)):
                 return False
             media.check_directory(video.parent, fd)
             media.check_directory(previous.parent, previous_fd)
