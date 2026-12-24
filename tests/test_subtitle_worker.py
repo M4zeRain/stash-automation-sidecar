@@ -486,6 +486,51 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.job(), ('finished', 1, 'en'))
         self.subgen.detect.assert_called_once()
 
+    def long_video(self):
+        if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
+            self.skipTest('the development environment does not have FFmpeg')
+        subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'color=size=32x32:rate=1:duration=150',
+                        '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=16000:duration=150',
+                        '-c:v', 'mpeg4', '-threads', '1', '-c:a', 'pcm_s16le', str(self.video)], check=True, capture_output=True, timeout=30)
+        self.discover()
+
+    def test_language_other_than_english_needs_a_second_matching_sample(self):
+        self.long_video()
+        for heard, expected in (
+            (['en'], 'en'),
+            (['es', 'es'], 'es'),
+            (['nn', 'en', 'en'], 'en'),
+            (['nn', 'es', 'nn'], 'nn'),
+            (['nn', 'en', 'es'], 'nn'),
+            (['nn', subgen_client.SubgenError('und'), 'en'], 'nn'),
+        ):
+            with self.subTest(heard=heard):
+                self.caption.unlink(missing_ok=True)
+                self.db.executescript('DELETE FROM subtitle_jobs; DELETE FROM subtitle_outputs;')
+                self.discover()
+                self.subgen.detect.reset_mock()
+                self.subgen.detect.side_effect = heard
+                self.worker.run_once()
+                self.assertEqual(self.job(), ('finished', 1, expected))
+                self.assertEqual(self.subgen.english.call_args.args[1], expected)
+                self.assertEqual(self.subgen.detect.call_count, len(heard))
+
+    def test_language_samples_come_from_separate_parts_of_the_video(self):
+        self.long_video()
+        self.subgen.detect.side_effect = ['nn', 'es', 'en']
+        with patch.object(subgen_client, 'extract', wraps=subgen_client.extract) as extract:
+            self.worker.run_once()
+        starts = [call.kwargs['start'] for call in extract.call_args_list if 'start' in call.kwargs]
+        self.assertEqual(len(starts), 3)
+        self.assertTrue(all(abs(a - b) >= 30 for i, a in enumerate(starts) for b in starts[:i]))
+
+    def test_timeout_while_confirming_language_holds_subgen_requests(self):
+        self.long_video()
+        self.subgen.detect.side_effect = ['nn', subgen_client.SubgenTimeout('interrupted')]
+        self.worker.run_once()
+        self.assertEqual(self.job(), ('pending', 1, None))
+        self.subgen.english.assert_not_called()
+
     def test_ambiguous_timeout_defers_every_subgen_request(self):
         self.synthetic_video()
         other = self.folder / 'other.mkv'

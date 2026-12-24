@@ -31,6 +31,12 @@ Queue state and retries persist in SQLite.
 New skips record a reason such as an existing caption, missing audio, or
 no usable subtitle cues. Older skips may have no recorded reason.
 
+The sidecar detects the spoken language from a 30-second sample. It accepts
+English straight away. It confirms any other language with up to two samples
+from other parts of the video, because music or silence can be mistaken for an
+unrelated language. The first language heard twice is used. If no two samples
+agree, or the video is too short for more samples, the first result is used.
+
 Before submitting work, the sidecar checks host `MemAvailable` and memory PSI
 `full avg60`. When llama.cpp's private `GET /props` route confirms a loaded
 model, the lower memory threshold applies. An unknown model state uses the
