@@ -19,8 +19,8 @@ network.
 ## Status API
 
 Set `AUTOMATION_API_PORT`, for example to `9998`, to let the [Stash plugin](plugin.md)
-read the sidecar's status. It is off by default. The API is read-only and requires the
-Stash API key in the `ApiKey` header. Keep the port on the Docker network that
+read the sidecar's status and request subtitle changes. It is off by default. The API
+requires the Stash API key in the `ApiKey` header. In dry-run mode it only reads. Keep the port on the Docker network that
 the sidecar shares with Stash, and do not publish it on the host.
 
 ## Storage and credentials
