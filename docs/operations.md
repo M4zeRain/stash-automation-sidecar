@@ -43,8 +43,43 @@ and SHA-256 manifest. The build verifies those checksums, checks the
 revision embedded in the archive and in the built image label, and
 writes the image ID to `IMAGE_ID`. Pass an image tag to `build-image.sh`
 if you need a tag other than the default derived from the commit. The
-GitHub container check builds through the same scripts. Apply reviewed
-releases through the normal operator rollout.
+GitHub container check builds through the same scripts.
+
+## Roll out a reviewed revision
+
+The bundle includes `rollout.sh`, which replaces the image of a sidecar that
+already runs under Docker Compose. It reads the running container to find the
+current image and Compose files. The last Compose file must set the sidecar's
+`image`. The Docker host also needs Python 3.
+
+1. Run `bash rollout.sh check`. It builds the image, confirms that only the
+   sidecar image would change, and loads the new image in an isolated container.
+2. Run `bash rollout.sh apply`. It pauses subtitle work, waits up to 15 minutes
+   for active work to finish, saves a private SQLite checkpoint, and replaces
+   the container. It finishes when the sidecar is healthy.
+3. To return to the earlier image, run `bash rollout.sh rollback`.
+
+Keep the bundle directory while its revision is deployed, because the running
+container uses the Compose file written there. Keep the previous one too for
+rollback. Run `bash rollout.sh status` to check the sidecar later. Use
+`bash rollout.sh subtitles` and `bash rollout.sh directories` to run the
+maintenance commands described below.
+
+Each `check`, `apply`, `rollback`, and `status` run saves its output under
+`/var/tmp/stash-automation-rollouts`. Only your account can read the logs by
+default. To share them with a group, or to change other defaults, create
+`~/.config/stash-automation-rollout.conf`.
+
+```sh
+ROLLOUT_LOG_GROUP=users
+```
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `ROLLOUT_CONTAINER` | `stash-automation` | Name of the running sidecar container. |
+| `ROLLOUT_WAIT_SECONDS` | `900` | Longest wait for active work to finish. |
+| `ROLLOUT_LOG_DIR` | `/var/tmp/stash-automation-rollouts` | Directory for rollout logs. |
+| `ROLLOUT_LOG_GROUP` | Empty | Group that can read the logs. |
 
 ## Container health
 
