@@ -130,7 +130,8 @@ expect "$old"
 
 echo '== check leaves an unrelated override file alone'
 touch "$work/stack/compose.override.yml"
-rollout check | grep -q 'compose.override.yml already exists'
+output=$(rollout check)
+[[ "$output" == *'compose.override.yml already exists'* ]]
 rm "$work/stack/compose.override.yml"
 
 echo '== apply gives up while a Stash task is running'
