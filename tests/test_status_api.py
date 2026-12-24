@@ -12,6 +12,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import automation
+import directory_reports
+import folder_review
 import healthcheck
 import status_api
 import subtitle_files
@@ -110,7 +112,7 @@ class StatusApiTests(unittest.TestCase):
         self.assertEqual(self.post({'file_id': '7', 'action': 'restore'}), (409, {'error': 'no_saved_caption'}))
         for body in (b'', b'{', b'\xff', [], None, 'remove', {'file_id': 7, 'action': 'remove'},
                      {'file_id': 'x', 'action': 'remove'}, {'file_id': '7', 'action': 'delete'},
-                     {'file_id': '7', 'action': ['remove']}, {**valid, 'more': 'x' * 2000}):
+                     {'file_id': '7', 'action': ['remove']}, {**valid, 'more': 'x' * status_api.MAX_BODY}):
             with self.subTest(body=body):
                 self.assertEqual(self.post(body), (400, {'error': 'bad_request'}))
         self.assertEqual(self.request('/v1/files', method='POST', body=b'{}'), (405, {'error': 'method_not_allowed'}))
@@ -119,6 +121,59 @@ class StatusApiTests(unittest.TestCase):
             self.assertEqual(self.post(valid), (409, {'error': 'changes_off'}))
             self.assertEqual(self.request('/v1/files?id=7')[1]['files'][0]['actions'], [])
         self.assertEqual(self.requests(), [])
+
+    def add_folder(self, name='download', *, manage=True):
+        root = self.temp / 'external'
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / 'notes.txt').write_text('fixture')
+        (self.temp / '.ready').touch()
+        reports = directory_reports.DirectoryReports(
+            subtitle_files.Media((root,), self.temp / '.ready'), automation.EXTENSIONS, 0)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            directory_reports.initialize(db)
+            reports.note(folder, media_removed=True)
+            reports.settle(db)
+        self.server.folders = folder_review.FolderReview(reports, (root,), manage=manage)
+        return folder
+
+    def test_leftover_folders_are_listed_and_managed(self):
+        folder = self.add_folder('ž' * 80)
+        with patch.object(folder_review, 'QUIET_SECONDS', 0):
+            self.assertEqual(self.request('/v1/status')[1]['folders'], {'review': 1, 'kept': 0})
+            status, body = self.request('/v1/folders?view=review&limit=10')
+            shown, = body['folders']
+            self.assertEqual((status, body['total'], shown['path'], shown['files'], shown['delete']),
+                             (200, 1, str(folder), [{'name': 'notes.txt', 'size': 7}], True))
+            choice = {'path': shown['path'], 'fingerprint': shown['fingerprint']}
+            for action, view in (('keep', 'kept'), ('show', 'review')):
+                status, body = self.post({**choice, 'action': action}, path='/v1/folders')
+                self.assertEqual((status, body['counts'][view]), (200, 1))
+                self.assertEqual(self.request(f'/v1/folders?view={view}')[1]['total'], 1)
+            self.assertEqual(self.post({**choice, 'fingerprint': '0' * 64, 'action': 'delete'}, path='/v1/folders'),
+                             (409, {'error': 'folder_changed'}))
+            status, body = self.post({**choice, 'action': 'delete'}, path='/v1/folders')
+            self.assertEqual((status, body['removed'], body['folder_removed'], body['counts']),
+                             (200, 1, True, {'review': 0, 'kept': 0}))
+        self.assertFalse(folder.exists())
+
+    def test_folder_requests_that_are_refused(self):
+        self.assertIsNone(self.request('/v1/status')[1]['folders'])
+        self.assertEqual(self.request('/v1/folders?view=review'), (409, {'error': 'folders_off'}))
+        folder = self.add_folder(manage=False)
+        valid = {'path': str(folder), 'fingerprint': '0' * 64, 'action': 'delete'}
+        self.assertEqual(self.request('/v1/folders?view=review')[1]['folders'][0]['reason'], 'changes_off')
+        self.assertEqual(self.post(valid, path='/v1/folders'), (409, {'error': 'changes_off'}))
+        self.assertEqual(self.post(valid, path='/v1/folders', key='wrong'), (401, {'error': 'unauthorized'}))
+        self.server.folders.manage = True
+        for change in ({'path': 7}, {'path': '\udcff'}, {'path': None}, {'fingerprint': 7}, {'action': 'purge'},
+                       {'action': ['delete']}):
+            with self.subTest(change=change):
+                self.assertEqual(self.post({**valid, **change}, path='/v1/folders'), (400, {'error': 'bad_request'}))
+        self.assertEqual(self.request('/v1/folders?view=all'), (400, {'error': 'bad_request'}))
+        (self.temp / '.ready').unlink()
+        self.assertEqual(self.request('/v1/folders?view=review'), (409, {'error': 'storage_unavailable'}))
+        self.assertTrue((folder / 'notes.txt').exists())
 
     def test_work_is_paused_and_resumed(self):
         self.assertTrue(self.request('/v1/status')[1]['manage'])
@@ -157,7 +212,7 @@ class StatusApiTests(unittest.TestCase):
             with self.subTest(path):
                 self.assertEqual(self.post(valid, path=path, key='wrong'), (401, {'error': 'unauthorized'}))
                 self.assertEqual(self.request(path), (405, {'error': 'method_not_allowed'}))
-                for body in (*invalid, {**valid, 'more': 'x' * 2000}):
+                for body in (*invalid, {**valid, 'more': 'x' * status_api.MAX_BODY}):
                     self.assertEqual(self.post(body, path=path), (400, {'error': 'bad_request'}), body)
                 with patch.dict(self.server.info, manage=False):
                     self.assertEqual(self.post(valid, path=path), (409, {'error': 'changes_off'}))

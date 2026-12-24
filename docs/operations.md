@@ -380,6 +380,17 @@ observations in SQLite across restarts. Confirm the directory's current
 contents before acting on a report. Directory reporting makes no changes
 to media, subtitles or Stash.
 
+The [Stash plugin](plugin.md) lists folders with leftovers and can delete their
+files where you allow it. To see the last 500 deletions, newest first, run:
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --deleted-files
+```
+
+Each JSON line has the folder, the file names, and the start time as Unix seconds.
+`removed` is the number of files that were deleted, in the order listed. It is `null`
+if the sidecar stopped before it finished.
+
 To find empty directories that predate tracking, run a one-time audit.
 
 ```sh

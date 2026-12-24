@@ -1,6 +1,6 @@
 # Folder review design
 
-Status: proposed on 2026-12-25
+Status: approved on 2026-12-25
 
 ## Why
 
@@ -23,7 +23,7 @@ subfolders, and folders whose video was removed while the sidecar was not watchi
 | Approach | Trade-off |
 | --- | --- |
 | A. List and Keep only | Cannot delete anything, but each cleanup still needs another tool. |
-| **B. List, Keep, and Delete in allowed locations (recommended)** | Finishes the job in one place. Deleting is permanent, so it is off until the operator names the locations, and it is confirmed for each folder. Without the setting this is the same as A. |
+| **B. List, Keep, and Delete in allowed locations (chosen)** | Finishes the job in one place. Deleting is permanent, so it is off until the operator names the locations, and it is confirmed for each folder. Without the setting this is the same as A. |
 | C. Move the files to a trash folder | Can be undone, but the trash needs its own storage, expiry, and restore page, and it frees no space until it is emptied. |
 
 ## Behavior
@@ -37,8 +37,8 @@ Stash Automation   Running   Version 4.11           [Pause]
 
 [To review 3]  [Kept 1]
 
-Example download                          Video removed 24 Dec
-/media/external/misc/Example download
+Example download
+/media/external/misc/Example download · last change 24 Dec, 21:10
   notes.txt      2 KB
   cover.nfo      1 KB
                                           [Keep]  [Delete 2 files]
@@ -49,8 +49,9 @@ This cannot be undone.                    [Delete]  [Cancel]
 
 - A folder is listed when a video, audio, or image file was removed from it and only
   other files remain. The files are read when the page asks for them.
-- **Keep** hides the folder. It returns to the list if its files change. The **Kept** view
-  has **Show again**.
+- **Keep** hides the folder. It returns to the list if its files change, also while the
+  sidecar is stopped: at startup it looks once at every folder on the list. The **Kept**
+  view has **Show again**.
 - **Delete** asks for confirmation in the row, then removes exactly the files that were
   shown, and the folder if it is empty afterwards.
 - In a location that is not allowed, there is no Delete button and the row says why.
@@ -73,12 +74,14 @@ size, change time, and inode. The sidecar deletes only if all of these hold:
 - The media sentinel is present, and the path has no symlinks or other volumes.
 - The folder still has only regular files that are not media, and the fingerprint matches.
 - Neither the folder nor a file in it has changed for an hour, so a download in progress
-  is left alone.
+  is left alone. This uses the change time that the file system sets itself, because
+  downloaders often set an older modification time.
 
 It checks each file again just before removing it, never enters subfolders, and removes
 the folder with a call that fails if anything is left. If something fails partway, it
 stops, reports what was removed, and the row shows what remains. Each deletion is logged
-and kept in a history of the last 500, with the file names.
+and kept in a history of the last 500, with the file names. The names are stored before
+the deletion starts. `python -m directory_reports --deleted-files` shows the history.
 
 ## Sidecar
 

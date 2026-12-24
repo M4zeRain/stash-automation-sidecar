@@ -1,4 +1,4 @@
-// Shows the Stash Automation sidecar's status in the top bar, manages its queue on a page, and subtitles in File Info.
+// Shows the Stash Automation sidecar's status in the top bar, manages its queue and leftover files on a page, and subtitles in File Info.
 (function () {
   "use strict";
 
@@ -19,6 +19,7 @@
   const FILES_PER_REQUEST = 20;
   const REFRESH_MS = 15000;
   const REQUEST_REFRESH_MS = 5000;
+  const REFRESH_HOUR_MS = 3600000;
 
   const STATES = {
     pending: "Waiting",
@@ -67,10 +68,25 @@
     media_unavailable: "the video or its storage is not available",
     nothing_to_cancel: "it has already started or was cancelled",
     subtitle_changed: "the subtitle was replaced after the request",
-    changes_off: "Stash Automation cannot change subtitles now",
+    changes_off: "Stash Automation is not making changes now",
     nothing_to_retry: "it is no longer failed or skipped",
     request_waiting: "a change to its subtitle is waiting",
+    not_listed: "it is no longer in this list",
+    folder_changed: "its files changed, so check them again",
+    changed_recently: "something in it changed less than an hour ago",
+    location_not_allowed: "deleting is not allowed in this location",
+    too_many_files: "it has too many files",
+    storage_unavailable: "the media storage is not available",
+    folders_off: "folder reports are turned off",
     failed: "an error occurred. See the sidecar's log",
+  };
+  const FOLDER_VIEWS = { review: "To review", kept: "Kept" };
+  const FOLDER_ACTIONS = { keep: "keep", show: "show", delete: "delete the files in" };
+  const KEEPS_FILES = {
+    location_not_allowed: "Deleting is not allowed in this location.",
+    too_many_files: "It has too many files to delete here.",
+    unreadable: "Stash Automation cannot read this folder.",
+    changes_off: "Dry run, nothing can be changed.",
   };
   const ERRORS = {
     unreachable: "Cannot reach Stash Automation. Check that it is running and that the address in the plugin settings is correct.",
@@ -180,6 +196,20 @@
 
   const fileName = (path) => path.split("/").pop();
 
+  const count = (number, noun) => `${number} ${noun}${number === 1 ? "" : "s"}`;
+
+  function fileSize(bytes) {
+    if (bytes < 1000) return count(bytes, "byte");
+    const units = ["bytes", "KB", "MB", "GB", "TB"];
+    let unit = 0;
+    let size = bytes;
+    while (size >= 1000 && unit < units.length - 1) {
+      size /= 1000;
+      unit += 1;
+    }
+    return `${size.toFixed(size < 10 ? 1 : 0)} ${units[unit]}`;
+  }
+
   function languageName(code) {
     if (!code) return "Unknown language";
     try {
@@ -265,7 +295,7 @@
     return h("span", { className: `stash-automation-label stash-automation-${tone}` }, label);
   }
 
-  function StatusFacts({ data }) {
+  function StatusFacts({ data, panel }) {
     const { counts } = data.subtitles;
     const fact = (name, value) => h("div", { key: name }, h("dt", null, name), h("dd", null, value));
     return h(React.Fragment, null,
@@ -273,7 +303,8 @@
       h("dl", { className: "stash-automation-facts" },
         fact("Subtitles", subtitleActivity(data)),
         data.enabled && fact("Waiting", counts.pending),
-        data.enabled && fact("Failed", counts.failed)));
+        data.enabled && fact("Failed", counts.failed),
+        panel && data.folders?.review > 0 && fact("Folders", `${data.folders.review} to review`)));
   }
 
   // Top bar icon and panel
@@ -287,7 +318,7 @@
     }, [close]);
     return h("div", { className: "stash-automation-panel" },
       h("div", { className: "stash-automation-panel-title" }, h("strong", null, "Stash Automation"), h(StatusLabel, { result })),
-      !result ? h(Loading) : result.ok ? h(StatusFacts, { data: result.data }) : h(Problem, { result }),
+      !result ? h(Loading) : result.ok ? h(StatusFacts, { data: result.data, panel: true }) : h(Problem, { result }),
       h(Link, { to: PAGE_PATH, className: "btn btn-secondary btn-sm btn-block", onClick: close }, "Open queue"));
   }
 
@@ -333,7 +364,31 @@
         h(Icon), attention && h("span", { className: "stash-automation-dot" })));
   }
 
-  // Queue page
+  // Parts of the page
+
+  function Filters({ label, names, options, chosen, counts, choose }) {
+    return h("div", { className: "stash-automation-filters", role: "group", "aria-label": label }, options.map((name) =>
+      h(Button, { key: name, size: "sm", variant: name === chosen ? "primary" : "secondary", "aria-pressed": name === chosen,
+        onClick: () => choose(name) }, names[name], counts[name] !== undefined && ` ${counts[name]}`)));
+  }
+
+  // Says what a button did. It takes the focus, because the button that was used disappears.
+  function Outcome({ box, text, problem }) {
+    return h("div", { ref: box, tabIndex: -1, role: "status",
+      className: `stash-automation-outcome${problem ? " stash-automation-problem" : ""}` }, text);
+  }
+
+  function Pages({ page, total, show }) {
+    const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    if (pages <= 1 && page <= 1) return null;
+    return h("div", { className: "stash-automation-pages" },
+      h(ButtonGroup, null,
+        h(Button, { variant: "secondary", disabled: page <= 1, onClick: () => show(Math.min(page - 1, pages)) }, "Previous"),
+        h(Button, { variant: "secondary", disabled: page >= pages, onClick: () => show(page + 1) }, "Next")),
+      h("span", null, `Page ${page} of ${pages}`));
+  }
+
+  // Subtitle queue
 
   function JobRow({ job, sceneId, retry }) {
     const name = fileName(job.path);
@@ -369,8 +424,7 @@
       problem && h("p", { className: "stash-automation-problem", role: "alert" }, problem));
   }
 
-  function QueuePage() {
-    const result = useLiveStatus();
+  function SubtitleQueue({ result }) {
     const history = useHistory();
     const query = new URLSearchParams(useLocation().search);
     const state = FILTERS.includes(query.get("state")) ? query.get("state") : "pending";
@@ -381,14 +435,14 @@
     const outcome = React.useRef(null);
     const retrying = React.useRef(false);
     // Reload the list when the queue changes, not on every status check.
-    const version = result?.ok ? JSON.stringify([result.data.subtitles.counts, result.data.subtitles.current]) : result?.error;
+    const version = JSON.stringify([result.data.subtitles.counts, result.data.subtitles.current]);
 
     React.useEffect(() => {
       setList(null);
       setRetried(({ count }) => ({ count }));
     }, [state, page]);
     React.useEffect(() => {
-      if (!result) return;
+      if (!result.data.enabled) return;
       const request = ++latest.current;
       const newest = () => request === latest.current;
       ask({ operation: "jobs", state, offset: (page - 1) * PAGE_SIZE }).then(async (answer) => {
@@ -422,9 +476,8 @@
     }
 
     const show = (nextState, nextPage) => history.push(`${PAGE_PATH}?state=${nextState}&page=${nextPage}`);
-    const counts = result?.ok ? result.data.subtitles.counts : {};
+    const { counts } = result.data.subtitles;
     const total = list?.answer.ok ? list.answer.data.total : 0;
-    const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
     const retryable = state === "failed" && list?.answer.ok ? list.answer.data.retryable : 0;
 
     let content;
@@ -437,26 +490,169 @@
         h(JobRow, { key: job.file_id, job, sceneId: list.scenes[job.file_id], retry })));
     }
 
+    return h(React.Fragment, null,
+      h(StatusFacts, { data: result.data }),
+      result.data.enabled && h(React.Fragment, null,
+        h("h3", null, "Subtitle queue"),
+        h(Filters, { label: "Show", names: STATES, options: FILTERS, chosen: state, counts, choose: (name) => show(name, 1) }),
+        h(Outcome, { box: outcome, ...retried }),
+        retryable > 1 && h("div", { className: "stash-automation-actions" },
+          h(Button, { size: "sm", variant: "secondary", onClick: () => retry() }, `Retry all ${retryable}`)),
+        content,
+        h(Pages, { page, total, show: (next) => show(state, next) })));
+  }
+
+  // Folders with leftover files
+
+  function FolderRow({ folder, act }) {
+    const [confirming, setConfirming] = React.useState(false);
+    const question = React.useRef(null);
+    const remove = React.useRef(null);
+    const declined = React.useRef(false);
+    // As in the scene section, the focus follows the question.
+    React.useEffect(() => {
+      if (confirming) question.current?.focus();
+      else if (declined.current) remove.current?.focus();
+      declined.current = false;
+    }, [confirming]);
+    const name = fileName(folder.path);
+    const files = count(folder.file_count, "file");
+    const more = folder.file_count - folder.files.length;
+    const id = `stash-automation-folder-${folder.fingerprint}`;
+    const button = (label, onClick, extra) =>
+      h(Button, { size: "sm", variant: "secondary", "aria-label": `${label}: ${name}`, onClick, ...extra }, label);
+    const buttons = () => {
+      if (folder.reason === "changes_off" || !folder.fingerprint) return null;
+      if (folder.kept) return h("div", { className: "stash-automation-actions" }, button("Show again", () => act(folder, "show")));
+      if (!confirming || !folder.delete) {
+        return h("div", { className: "stash-automation-actions" }, button("Keep", () => act(folder, "keep")),
+          folder.delete && button(`Delete ${files}`, () => setConfirming(true), { ref: remove }));
+      }
+      return h("div", { ref: question, tabIndex: -1, className: "stash-automation-confirm", role: "group", "aria-labelledby": id },
+        h("p", { id }, `Delete ${files} and the folder "${name}"? This cannot be undone.`),
+        h("div", { className: "stash-automation-actions" },
+          button("Delete", () => act(folder, "delete"), { variant: "danger" }),
+          button("Cancel", () => {
+            declined.current = true;
+            setConfirming(false);
+          })));
+    };
+    return h("li", null,
+      h("div", { className: "stash-automation-name" }, h("strong", null, name)),
+      h("div", { className: "stash-automation-result text-muted" }, folder.path,
+        folder.changed_at && ` · last change ${time(folder.changed_at * 1000)}`),
+      folder.files.length > 0 && h("ul", { className: "stash-automation-files" }, folder.files.map((file) =>
+        h("li", { key: file.name }, h("span", { className: "stash-automation-name" }, file.name),
+          h("span", { className: "text-muted" }, fileSize(file.size)))),
+      more > 0 && h("li", null, `and ${count(more, "more file")}`)),
+      !folder.kept && folder.reason && h("div", { className: "stash-automation-result" },
+        folder.reason === "changed_recently" ? `Can be deleted after ${time(folder.delete_after * 1000)}.`
+          : KEEPS_FILES[folder.reason] || folder.reason),
+      buttons());
+  }
+
+  function describeFolderChange(action, name, answer) {
+    if (!answer.ok && action === "delete" && answer.error !== "refused") {
+      return { problem: true, text: `No answer about deleting the files in ${name}. It may still be running, so check the list again in a minute.` };
+    }
+    if (!answer.ok) return { problem: true, text: `Could not ${FOLDER_ACTIONS[action]} ${name}: ${describeFailure(answer)}` };
+    if (action === "keep") return { text: `${name} is kept as it is. It returns to the list if its files change.` };
+    if (action === "show") return { text: `${name} is back in the list.` };
+    const { removed, total, stopped, folder_removed: folderRemoved } = answer.data;
+    if (stopped) {
+      return { problem: true, text: `Deleted ${removed} of ${count(total, "file")} in ${name}. The rest were left alone, because ${
+        stopped === "changed" ? "a file changed meanwhile." : "an error occurred. See the sidecar's log."}` };
+    }
+    return { text: `Deleted ${count(total, "file")}${folderRemoved ? ` and the folder ${name}.`
+      : ` in ${name}. The folder itself could not be removed.`}` };
+  }
+
+  function FolderList({ result }) {
+    const history = useHistory();
+    const query = new URLSearchParams(useLocation().search);
+    const view = query.get("list") === "kept" ? "kept" : "review";
+    const page = Math.max(1, parseInt(query.get("page"), 10) || 1);
+    const [answer, setAnswer] = React.useState(null);
+    const latest = React.useRef(0);
+    const [changed, setChanged] = React.useState({ count: 0 });
+    const outcome = React.useRef(null);
+    const busy = React.useRef(false);
+    const counts = result.data.folders;
+    const version = JSON.stringify(counts);
+
+    React.useEffect(() => {
+      setAnswer(null);
+      setChanged((previous) => ({ count: previous.count }));
+    }, [view, page]);
+    React.useEffect(() => {
+      const request = ++latest.current;
+      let timer;
+      ask({ operation: "folders", view, offset: (page - 1) * PAGE_SIZE }).then((next) => {
+        if (request !== latest.current) return;
+        setAnswer(next);
+        // Offer the button as soon as a folder has been quiet for long enough.
+        const ready = next.ok ? next.data.folders.map((folder) => folder.delete_after).filter(Boolean) : [];
+        if (ready.length) {
+          timer = setTimeout(() => setChanged((previous) => ({ ...previous, count: previous.count + 1 })),
+            Math.min(REFRESH_HOUR_MS, Math.max(5000, Math.min(...ready) * 1000 - Date.now() + 1000)));
+        }
+      });
+      return () => {
+        latest.current += 1;
+        clearTimeout(timer);
+      };
+    }, [view, page, version, changed.count]);
+
+    async function act(folder, action) {
+      if (busy.current) return;
+      busy.current = true;
+      outcome.current?.focus({ preventScroll: true });
+      const { path, fingerprint } = folder;
+      const done = await changeQueue({ operation: "folder", path, fingerprint, action });
+      busy.current = false;
+      setChanged((previous) => ({ count: previous.count + 1, ...describeFolderChange(action, fileName(path), done) }));
+    }
+
+    const show = (list, next) => history.push(`${PAGE_PATH}?view=folders&list=${list}&page=${next}`);
+    let content;
+    if (!answer) content = h(Loading);
+    else if (!answer.ok) {
+      content = answer.error === "refused"
+        ? h("p", { className: "stash-automation-problem", role: "alert" }, `Cannot show the folders: ${describeFailure(answer)}`)
+        : h(Problem, { result: answer });
+    } else if (!answer.data.folders.length) {
+      content = h("p", { className: "text-muted" }, page > 1 ? "Nothing on this page."
+        : answer.data.total ? "These folders just changed. Check again in a few minutes." : "Nothing here.");
+    } else {
+      content = h("ul", { className: "stash-automation-jobs stash-automation-folders" }, answer.data.folders.map((folder) =>
+        h(FolderRow, { key: `${folder.path}:${folder.fingerprint}`, folder: { ...folder, kept: view === "kept" }, act })));
+    }
+    return h(React.Fragment, null,
+      result.data.health && h("p", { className: "stash-automation-problem", role: "alert" }, result.data.health),
+      h("h3", null, "Folders with leftover files"),
+      h("p", { className: "text-muted" }, "A video, audio file, or image was removed from these folders, and only other files remain."),
+      h(Filters, { label: "Show", names: FOLDER_VIEWS, options: ["review", "kept"], chosen: view, counts, choose: (name) => show(name, 1) }),
+      h(Outcome, { box: outcome, ...changed }),
+      content,
+      h(Pages, { page, total: answer?.ok ? answer.data.total : 0, show: (next) => show(view, next) }));
+  }
+
+  // Page
+
+  function Page() {
+    const result = useLiveStatus();
+    const history = useHistory();
+    const wanted = new URLSearchParams(useLocation().search).get("view") === "folders" ? "folders" : "subtitles";
+    const folders = result?.ok ? result.data.folders : null;
+    const view = folders ? wanted : "subtitles";
     return h("div", { className: "stash-automation-page" },
       h("div", { className: "stash-automation-heading" }, h("h2", null, "Stash Automation"), h(StatusLabel, { result }),
         result?.ok && h("span", { className: "text-muted" }, `Version ${result.data.version}`),
         result?.ok && result.data.enabled && h(PauseButton, { data: result.data })),
-      result && !result.ok ? h(Problem, { result }) : result && !result.data.enabled ? h(StatusFacts, { data: result.data }) : h(React.Fragment, null,
-        result && h(StatusFacts, { data: result.data }),
-        h("h3", null, "Subtitle queue"),
-        h("div", { className: "stash-automation-filters", role: "group", "aria-label": "Show" }, FILTERS.map((name) =>
-          h(Button, { key: name, size: "sm", variant: name === state ? "primary" : "secondary", "aria-pressed": name === state,
-            onClick: () => show(name, 1) }, STATES[name], counts[name] !== undefined && ` ${counts[name]}`))),
-        h("div", { ref: outcome, tabIndex: -1, role: "status",
-          className: `stash-automation-outcome${retried.problem ? " stash-automation-problem" : ""}` }, retried.text),
-        retryable > 1 && h("div", { className: "stash-automation-actions" },
-          h(Button, { size: "sm", variant: "secondary", onClick: () => retry() }, `Retry all ${retryable}`)),
-        content,
-        (pages > 1 || page > 1) && h("div", { className: "stash-automation-pages" },
-          h(ButtonGroup, null,
-            h(Button, { variant: "secondary", disabled: page <= 1, onClick: () => show(state, Math.min(page - 1, pages)) }, "Previous"),
-            h(Button, { variant: "secondary", disabled: page >= pages, onClick: () => show(state, page + 1) }, "Next")),
-          h("span", null, `Page ${page} of ${pages}`))));
+      folders && h(Filters, { label: "View", names: { subtitles: "Subtitles", folders: "Folders" }, options: ["subtitles", "folders"],
+        chosen: view, counts: { folders: folders.review },
+        choose: (name) => history.push(name === "folders" ? `${PAGE_PATH}?view=folders` : PAGE_PATH) }),
+      !result ? h(Loading) : !result.ok ? h(Problem, { result }) : h(view === "folders" ? FolderList : SubtitleQueue, { result }));
   }
 
   // Scene section
@@ -652,7 +848,7 @@
     }
   }
 
-  register("queue page", () => PluginApi.register.route(PAGE_PATH, QueuePage));
+  register("page", () => PluginApi.register.route(PAGE_PATH, Page));
   register("top bar icon", () => PluginApi.patch.before("MainNavBar.UtilityItems", (props) =>
     [{ ...props, children: h(React.Fragment, null, h(TopBarButton), props.children) }]));
   register("scene section", () => PluginApi.patch.after("SceneFileInfoPanel", (props, ...rest) => {

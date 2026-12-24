@@ -19,6 +19,8 @@ API_VERSION = 1
 PAGE = 50
 MAX_FILES = 20
 ACTIONS = ('remove', 'regenerate', 'restore', 'cancel')
+FOLDER_VIEWS = ('review', 'kept')
+FOLDER_ACTIONS = ('keep', 'show', 'delete')
 TIMEOUT = 10
 CONFIGURATION = 'query($ids: [ID!]) { configuration { general { apiKey } plugins(include: $ids) } }'
 
@@ -60,6 +62,14 @@ def build_request(args):
         return '/v1/retry', {'file_id': args['id']}
     if operation == 'retry_failed':
         return '/v1/retry', {'all_failed': True}
+    if operation == 'folders':
+        view, offset = args.get('view'), args.get('offset', 0)
+        if view in FOLDER_VIEWS and type(offset) is int and offset >= 0:
+            return '/v1/folders?' + urlencode({'view': view, 'limit': PAGE, 'offset': offset}), None
+    if operation == 'folder' and args.get('action') in FOLDER_ACTIONS:
+        body = {name: args.get(name) for name in ('path', 'fingerprint', 'action')}
+        if all(isinstance(value, str) for value in body.values()):
+            return '/v1/folders', body
     raise Problem('bad_request')
 
 

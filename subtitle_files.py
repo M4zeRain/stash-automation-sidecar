@@ -22,6 +22,22 @@ class MediaUnavailable(OSError):
     pass
 
 
+def valid_text(path):
+    """Linux allows names that are not valid text, but SQLite and JSON cannot hold them."""
+    try:
+        str(path).encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def resolve(path):
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as error:  # Python 3.12 raises this for a symlink loop.
+        raise MediaUnavailable(f'Media directory is a symlink loop: {path}') from error
+
+
 class Output(NamedTuple):
     caption_path: str
     video_path: str
@@ -49,7 +65,7 @@ class Media:
     def directory(self, parent):
         if not self.available() or not any(parent == root or root in parent.parents for root in self.roots):
             raise MediaUnavailable(f'Media directory outside available watched volumes: {parent}')
-        if parent.resolve(strict=True) != parent:
+        if resolve(parent) != parent:
             raise MediaUnavailable(f'Media directory contains a symlink: {parent}')
         fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -59,7 +75,7 @@ class Media:
             os.close(fd)
 
     def check_directory(self, parent, fd):
-        if (not self.available() or parent.resolve(strict=True) != parent
+        if (not self.available() or resolve(parent) != parent
                 or not os.path.samestat(parent.stat(), os.fstat(fd))):
             raise MediaUnavailable(f'Media volume or directory changed: {parent}')
 

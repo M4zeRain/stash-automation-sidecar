@@ -5,6 +5,7 @@
 !automation.py
 !directory_cleanup.py
 !directory_reports.py
+!folder_review.py
 !healthcheck.py
 !stash_tasks.py
 !status_api.py

@@ -1,6 +1,7 @@
 """Optional HTTP API for the Stash plugin.
 
-It reports the queue, pauses it, and retries videos. Requests that change a caption are stored for the subtitle worker.
+It reports the queue, pauses it, retries videos, and manages folders with leftover files. Requests that change a
+caption are stored for the subtitle worker.
 It runs beside the sidecar's own work. A problem here is logged and never stops that work.
 """
 
@@ -17,7 +18,9 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+import folder_review
 import healthcheck
+from subtitle_files import valid_text
 import subtitle_queue
 import subtitle_requests
 import subtitle_retry
@@ -28,7 +31,7 @@ API_VERSION = 1
 KEY_PATH = Path('/run/secrets/stash_api_key')
 MAX_JOBS = 100
 MAX_FILES = 20
-MAX_BODY = 1024
+MAX_BODY = 32 * 1024  # Room for a long folder path.
 MAX_CONNECTIONS = 8
 REQUEST_SECONDS = 10
 log = logging.getLogger('stash-automation.api')
@@ -68,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
             status, body = 200, action()
         except RequestError as error:
             status, body = error.status, {'error': error.code}
+        except folder_review.Refused as error:
+            status, body = 409, {'error': error.code}
         except (OSError, sqlite3.Error):
             log.exception('Could not answer an API request')
             status, body = 503, {'error': 'unavailable'}
@@ -76,7 +81,8 @@ class Handler(BaseHTTPRequestHandler):
     def answer(self):
         self.authorize()
         url = urlsplit(self.path)
-        route = {'/v1/status': self.get_status, '/v1/jobs': self.get_jobs, '/v1/files': self.get_files}.get(url.path)
+        route = {'/v1/status': self.get_status, '/v1/jobs': self.get_jobs, '/v1/files': self.get_files,
+                 '/v1/folders': self.get_folders}.get(url.path)
         if url.path in ('/v1/requests', '/v1/pause', '/v1/retry'):
             raise RequestError(405, 'method_not_allowed')
         if route is None:
@@ -96,7 +102,8 @@ class Handler(BaseHTTPRequestHandler):
         # Read the body first. Closing the connection before that could lose the answer.
         body = self.read_body()
         self.authorize()
-        route = {'/v1/requests': self.store_request, '/v1/pause': self.set_pause, '/v1/retry': self.retry}.get(self.path)
+        route = {'/v1/requests': self.store_request, '/v1/pause': self.set_pause, '/v1/retry': self.retry,
+                 '/v1/folders': self.change_folder}.get(self.path)
         if route is None:
             raise RequestError(405, 'method_not_allowed')
         try:
@@ -148,6 +155,21 @@ class Handler(BaseHTTPRequestHandler):
             log.info('Videos put back in the subtitle queue from Stash: %d', retried)
             return dict(retried=retried)
 
+    def folders(self):
+        if self.server.folders is None:
+            raise RequestError(409, 'folders_off')
+        return self.server.folders
+
+    def change_folder(self, request):
+        path, fingerprint, action = (request.get(name) for name in ('path', 'fingerprint', 'action'))
+        if (not isinstance(path, str) or not valid_text(path) or not isinstance(fingerprint, str)
+                or action not in folder_review.ACTIONS):
+            raise RequestError(400, 'bad_request')
+        folders = self.folders()
+        with closing(sqlite3.connect(self.server.db_path, timeout=5)) as db:
+            result = folders.act(db, path, fingerprint, action, now=time.time())
+            return dict(result, counts=folders.counts(db))
+
     def refuse(self):
         self.reply(405, {'error': 'method_not_allowed'})
 
@@ -167,7 +189,8 @@ class Handler(BaseHTTPRequestHandler):
     def get_status(self, db, query):
         info = self.server.info
         return dict(api=API_VERSION, version=info['version'], mode=info['mode'], health=healthcheck.health_error(),
-                    manage=info['manage'], subtitles=subtitle_status.overview(db, time.time()))
+                    manage=info['manage'], subtitles=subtitle_status.overview(db, time.time()),
+                    folders=self.server.folders.counts(db) if self.server.folders else None)
 
     def get_jobs(self, db, query):
         state = query.get('state', [''])[-1]
@@ -176,6 +199,13 @@ class Handler(BaseHTTPRequestHandler):
         return subtitle_status.jobs(db, state, limit=whole_number(query, 'limit', 50, 1, MAX_JOBS),
                                     offset=whole_number(query, 'offset', 0, 0, 10**9),
                                     manage=self.server.info['manage'])
+
+    def get_folders(self, db, query):
+        view = query.get('view', [''])[-1]
+        if view not in folder_review.VIEWS:
+            raise RequestError(400, 'bad_request')
+        return self.folders().page(db, view, limit=whole_number(query, 'limit', 50, 1, MAX_JOBS),
+                                   offset=whole_number(query, 'offset', 0, 0, 10**9), now=time.time())
 
     def get_files(self, db, query):
         file_ids = list(dict.fromkeys(query.get('id', [])))
@@ -242,9 +272,10 @@ class Server(ThreadingHTTPServer):
         log.warning('An API request failed', exc_info=True)
 
 
-def serve(host, port, db_path, media, info, *, key_path=KEY_PATH):
+def serve(host, port, db_path, media, info, *, folders=None, key_path=KEY_PATH):
     server = Server((host, port), Handler)
     server.db_path, server.media, server.info, server.key_path = db_path, media, info, key_path
+    server.folders = folders
     try:
         threading.Thread(target=server.serve_forever, name='status-api', daemon=True).start()
     except RuntimeError:
@@ -253,7 +284,7 @@ def serve(host, port, db_path, media, info, *, key_path=KEY_PATH):
     return server
 
 
-def start(port_text, db_path, media, info, *, key_path=KEY_PATH, host=''):
+def start(port_text, db_path, media, info, *, folders=None, key_path=KEY_PATH, host=''):
     """Start the API if a port is set. Return None if it is off or cannot start."""
     if not port_text:
         return None
@@ -261,7 +292,7 @@ def start(port_text, db_path, media, info, *, key_path=KEY_PATH, host=''):
         log.error('AUTOMATION_API_PORT must be a port number from 1 to 65535; the API is off')
         return None
     try:
-        server = serve(host, int(port_text), db_path, media, info, key_path=key_path)
+        server = serve(host, int(port_text), db_path, media, info, folders=folders, key_path=key_path)
     except (OSError, RuntimeError):
         log.exception('Could not start the API on port %s; other work can still proceed', port_text)
         return None
