@@ -41,7 +41,24 @@ for file in stash-automation.yml stash_automation.py stash-automation.js stash-a
 done
 bash "$work/old/build-image.sh"
 
-mkdir -p "$work/stack/media"
+# Stands in for a Docker failure while the container is being replaced.
+real_docker=$(command -v docker)
+mkdir "$work/bin"
+cat > "$work/bin/docker" <<SH
+#!/usr/bin/env bash
+if [[ -f "$work/fail-up" && " \$* " == *" up "* ]]; then
+  echo 'Simulated Docker failure.' >&2
+  exit 1
+fi
+exec "$real_docker" "\$@"
+SH
+chmod +x "$work/bin/docker"
+export PATH=$work/bin:$PATH
+
+override=$work/stack/docker-compose.override.yml
+names_image() { grep -q "image: stash-automation-sidecar:git-${1:0:7}\$" "$override"; }
+
+mkdir -p "$work/stack/media" "$work/earlier-kit"
 touch "$work/stack/media/.stash-automation-volume-ok"
 printf 'rehearsal' > "$work/stack/api-key"
 cat > "$work/stack/stash.py" <<'PY'
@@ -70,7 +87,7 @@ class Stash(BaseHTTPRequestHandler):
 
 HTTPServer(('', 9999), Stash).serve_forever()
 PY
-cat > "$work/stack/base.yml" <<YAML
+cat > "$work/stack/docker-compose.yml" <<YAML
 services:
   stash:
     image: stash-automation-sidecar:git-${old:0:7}
@@ -80,6 +97,7 @@ services:
       interval: 1s
     volumes: ["./stash.py:/stash.py:ro", "./media:/media/library"]
   sidecar:
+    image: stash-automation-sidecar:outdated
     container_name: $project
     init: true
     depends_on: {stash: {condition: service_healthy}}
@@ -95,19 +113,25 @@ volumes:
 secrets:
   stash_api_key: {file: ./api-key}
 YAML
-cat > "$work/stack/override.yml" <<YAML
+cat > "$work/earlier-kit/compose.stash-automation.yml" <<YAML
 services:
   sidecar:
     image: stash-automation-sidecar:git-${old:0:7}
     environment: {AUTOMATION_SUBTITLES: "1", AUTOMATION_API_PORT: "9998"}
 YAML
 docker compose --project-name "$project" --project-directory "$work/stack" \
-  -f "$work/stack/base.yml" -f "$work/stack/override.yml" up -d --wait
+  -f "$work/stack/docker-compose.yml" -f "$work/earlier-kit/compose.stash-automation.yml" up -d --wait
 expect "$old"
 
 echo '== check changes nothing'
 rollout check
 expect "$old"
+[[ ! -e "$override" ]]
+
+echo '== check leaves an unrelated override file alone'
+touch "$work/stack/compose.override.yml"
+rollout check | grep -q 'compose.override.yml already exists'
+rm "$work/stack/compose.override.yml"
 
 echo '== apply gives up while a Stash task is running'
 touch "$work/stack/media/busy"
@@ -126,11 +150,24 @@ with sqlite3.connect("/config/state.db", timeout=30) as db:
     db.execute("DELETE FROM tasks")
 '
 rm "$work/stack/media/busy"
+[[ ! -e "$override" ]]
+
+echo '== a failed replacement leaves no Compose file behind'
+touch "$work/fail-up"
+refused apply
+rm "$work/fail-up"
+expect "$old"
+[[ ! -e "$override" ]]
 
 echo '== apply, then refuse to apply twice'
 rollout apply
 expect "$new"
 refused apply
+names_image "$new"
+
+echo '== starting the stack the usual way keeps the new image'
+(cd "$work/stack" && docker compose --project-name "$project" up -d --wait)
+expect "$new"
 
 echo '== another container can read the API with the key'
 docker compose --project-name "$project" exec -T stash python - <<'PY'
@@ -155,12 +192,22 @@ PY
 echo '== rollback'
 rollout rollback
 expect "$old"
+names_image "$old"
+
+echo '== a failed replacement restores the installed Compose file'
+touch "$work/fail-up"
+refused apply
+rm "$work/fail-up"
+expect "$old"
+names_image "$old"
 
 echo '== rollback after the new container stops'
 rollout apply
+names_image "$new"
 docker stop --timeout 2 "$project" >/dev/null
 rollout rollback
 expect "$old"
+names_image "$old"
 rollout status
 
 echo '== logs are complete and group readable'

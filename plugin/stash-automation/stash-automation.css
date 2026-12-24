@@ -13,7 +13,7 @@
 
 .stash-automation-dot {
   background: #ff7373;
-  border: 2px solid #202b33;
+  border: 2px solid var(--stash-automation-bar, #394b59);
   border-radius: 50%;
   height: 0.75rem;
   position: absolute;
@@ -22,9 +22,25 @@
   width: 0.75rem;
 }
 
-.stash-automation-popover {
+/* The bar can be see-through, so its color lies on top of the page color. */
+.popover.stash-automation-popover {
+  background-color: var(--stash-automation-backdrop, #202b33);
+  background-image: linear-gradient(var(--stash-automation-bar, #394b59), var(--stash-automation-bar, #394b59));
+  border: 1px solid rgba(138, 155, 168, 0.35);
   max-width: calc(100vw - 1rem);
   width: 20rem;
+}
+
+.stash-automation-popover .popover-body {
+  color: var(--stash-automation-text, #f5f8fa);
+}
+
+.stash-automation-popover.bs-popover-bottom > .arrow::after {
+  border-bottom-color: var(--stash-automation-bar, #394b59);
+}
+
+.stash-automation-popover.bs-popover-top > .arrow::after {
+  border-top-color: var(--stash-automation-bar, #394b59);
 }
 
 .stash-automation-panel-title,

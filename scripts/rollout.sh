@@ -54,18 +54,77 @@ load_previous() {
   previous_revision=${record[0]} previous_image=${record[1]} previous_id=${record[2]} service=${record[5]}
   IFS=, read -r -a files <<< "${record[6]}"
   IFS=, read -r -a env_files <<< "${record[7]:-}"
-  before=(docker compose --project-name "${record[3]}" --project-directory "${record[4]}")
-  for file in "${env_files[@]}"; do before+=(--env-file "$file"); done
-  after=("${before[@]}")
+  compose=(docker compose --project-name "${record[3]}" --project-directory "${record[4]}")
+  for file in "${env_files[@]}"; do compose+=(--env-file "$file"); done
+  before=("${compose[@]}")
   for file in "${files[@]}"; do before+=(-f "$file"); done
   previous_overlay=${files[-1]}
+  choose_installed "${record[4]}" "${files[@]}"
   unset 'files[-1]'
+  after=("${compose[@]}")
   for file in "${files[@]}"; do after+=(-f "$file"); done
+  deploy=("${after[@]}" -f "$installed")
   after+=(-f "$overlay")
 }
 
-write_overlay() {
-  python3 - "$previous_overlay" "$overlay" "$previous_image" "$next_image" <<'PY'
+# Keep the sidecar's image in the project directory, where a plain "docker compose up" finds it.
+# Arguments: project directory, then the Compose files in use.
+choose_installed() {
+  local directory=$1 main=$2 last=${*: -1} name existing
+  if [[ "$(dirname -- "$last")" -ef "$directory" ]]; then
+    installed=$last
+    return
+  fi
+  installed=$overlay
+  name=$(basename -- "$main")
+  (( $# == 3 )) && [[ "$(dirname -- "$main")" -ef "$directory" ]] || return 0
+  [[ "$name" =~ ^(docker-)?compose\.ya?ml$ ]] || return 0
+  for existing in "$directory"/{docker-,}compose.override.{yml,yaml}; do
+    if [[ -e "$existing" ]]; then
+      kept_reason="$existing already exists"
+      return
+    fi
+  done
+  if [[ ! -w "$directory" ]]; then
+    kept_reason="you cannot write to $directory"
+    return
+  fi
+  installed=$directory/${name%.*}.override.${name##*.}
+}
+
+explain_installed() {
+  if [[ "$installed" != "$overlay" ]]; then
+    [[ ! -e "$installed" || -w "$installed" ]] || fail "You cannot write to $installed."
+    printf 'The rollout will set the sidecar image in %s.\n' "$installed"
+  elif [[ -n "${kept_reason:-}" ]]; then
+    printf 'The sidecar image stays in %s, because %s.\n' "$installed" "$kept_reason"
+    printf 'Starting the stack without that file can bring back an older sidecar.\n'
+  fi
+}
+
+install_overlay() {
+  [[ "$installed" != "$overlay" ]] || return 0
+  rm -f -- INSTALLED.before
+  [[ ! -e "$installed" ]] || cp -- "$installed" INSTALLED.before
+  installing=1
+  cat -- "$overlay" > "$installed"
+}
+
+# Leave the project as it was when the new container never started.
+undo_install() {
+  [[ -n "${installing:-}" ]] || return 0
+  [[ "$(label org.opencontainers.image.revision 2>/dev/null)" != "$revision" ]] || return 0
+  if [[ -f INSTALLED.before ]]; then
+    cat -- INSTALLED.before > "$installed"
+  else
+    rm -f -- "$installed"
+  fi
+  printf 'Restored the earlier Compose configuration.\n' >&2
+}
+
+# Arguments: source file, target file, old image, new image.
+swap_image() {
+  python3 - "$@" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -124,7 +183,8 @@ check() {
   load_previous
   printf 'running=%s health=%s\n' "$previous_revision" "$(inspect '{{.State.Health.Status}}')"
   [[ "$(image_id "$previous_image")" == "$previous_id" ]] || fail "Tag $previous_image no longer names the running image."
-  write_overlay
+  swap_image "$previous_overlay" "$overlay" "$previous_image" "$next_image"
+  explain_installed
   compare_models
   docker exec "$container" python -c '
 from automation import CLEAN_MODE, EMPTY_DIRECTORY_CLEANUP, MEDIA_SENTINEL, ROOTS, SUBTITLES_ENABLED
@@ -242,18 +302,29 @@ show_status() {
 
 apply() {
   check
-  trap 'resume_subtitles || true' EXIT
+  trap 'undo_install || true; resume_subtitles || true' EXIT
   pause_subtitles
   wait_until_idle
   save_checkpoint
-  replace_container "$revision" "${after[@]}"
+  install_overlay
+  replace_container "$revision" "${deploy[@]}"
   printf 'Rollout complete. To undo it, run: bash %s/rollout.sh rollback\n' "$kit"
 }
 
 rollback() {
+  local current files file
   load_previous
   [[ "$(image_id "$previous_image")" == "$previous_id" ]] || fail "Tag $previous_image no longer names the previous image."
   [[ "$(label org.opencontainers.image.revision)" == "$revision" ]] || fail "Revision $revision is not deployed."
+  # The running container names the files to change back, which may differ from the earlier ones.
+  IFS=, read -r -a files <<< "$(label com.docker.compose.project.config_files)"
+  current=${files[-1]}
+  if [[ ! "$current" -ef "$overlay" ]]; then
+    [[ -w "$current" ]] || fail "You cannot write to $current."
+    swap_image "$current" "$kit/compose.rollback.yml" "$next_image" "$previous_image"
+    before=("${compose[@]}")
+    for file in "${files[@]}"; do before+=(-f "$file"); done
+  fi
   trap 'resume_subtitles || true' EXIT
   if [[ "$(inspect '{{.State.Running}} {{.State.Health.Status}}')" == 'true healthy' ]]; then
     pause_subtitles
@@ -261,6 +332,7 @@ rollback() {
   else
     printf 'The sidecar is not healthy, so rollback will not wait for active work.\n'
   fi
+  [[ "$current" -ef "$overlay" ]] || cat -- "$kit/compose.rollback.yml" > "$current"
   replace_container "$previous_revision" "${before[@]}"
 }
 

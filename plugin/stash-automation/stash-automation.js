@@ -275,13 +275,30 @@
     h("path", { d: "M6 12h5M14 12h4M6 16h8M17 16h1" }));
   }
 
+  // Themes for Stash often leave popovers out, so give the panel the colors of the bar it hangs from.
+  function matchTheme() {
+    const bar = document.querySelector(".top-nav");
+    if (!bar) return;
+    const root = document.documentElement.style;
+    const { backgroundColor, color } = getComputedStyle(bar);
+    root.setProperty("--stash-automation-bar", backgroundColor);
+    root.setProperty("--stash-automation-text", color);
+    // Only an opaque page color keeps the panel readable. Without one, the stylesheet's default applies.
+    const page = getComputedStyle(document.body).backgroundColor;
+    root.setProperty("--stash-automation-backdrop", page.startsWith("rgb(") ? page : "");
+  }
+
   function TopBarButton() {
     const result = useStatus();
     const [show, setShow] = React.useState(false);
     const [placement, setPlacement] = React.useState("bottom");
     const close = React.useCallback(() => setShow(false), []);
     // Stash moves the bar to the bottom of the screen on phones.
-    const place = (event) => setPlacement(event.currentTarget.getBoundingClientRect().top > window.innerHeight / 2 ? "top" : "bottom");
+    const place = (event) => {
+      matchTheme();
+      setPlacement(event.currentTarget.getBoundingClientRect().top > window.innerHeight / 2 ? "top" : "bottom");
+    };
+    React.useEffect(matchTheme, []);
     const id = React.useMemo(() => `stash-automation-panel-${Math.random().toString(36).slice(2)}`, []);
     const { label, attention } = summarize(result);
     const failed = result?.ok && result.data.enabled ? result.data.subtitles.counts.failed : 0;
