@@ -251,6 +251,26 @@ class SubtitleMoveTests(unittest.TestCase):
         self.assertEqual(self.tracked(), {str(target / 'new.mp4'): str(target / 'new.en.srt')})
         self.assertEqual(self.captions(), {'new.en.srt': SRT})
 
+    def test_a_found_video_waits_for_its_caption(self):
+        """Its job can be due before the caption has moved, and would write a new one in its place."""
+        new = self.folder / 'new.mp4'
+        self.video.rename(new)
+        scenes = [{'files': [{'id': '1', 'path': str(new), 'created_at': '1970-01-01T00:00:01+00:00',
+                              'mod_time': 'fixture', 'size': new.stat().st_size}]}]
+        subtitle_queue.discover(self.db, scenes, (self.root,), now=time.time(), backfill=True)
+        self.restart()
+        self.moves.settle_seconds = 60
+        job = 'SELECT status, attempts, last_error FROM subtitle_jobs'
+        with patch('subgen_client.probe_media', side_effect=AssertionError('The job ran too early.')):
+            self.worker.run_once()
+            self.assertEqual(self.db.execute(job).fetchone(), ('pending', 0, "waiting for the video's earlier caption"))
+            self.moves.settle_seconds = 0
+            with self.db:
+                self.db.execute('UPDATE subtitle_jobs SET retry_at=0')
+            self.worker.run_once()
+        self.assertEqual(self.db.execute(job).fetchone()[0], 'finished')
+        self.assertEqual(self.captions(), {'new.en.srt': SRT})
+
     def test_caption_in_a_folder_renamed_while_stopped_is_found(self):
         target = self.root / 'renamed'
         self.folder.rename(target)

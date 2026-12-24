@@ -110,7 +110,8 @@ install_overlay() {
   cat -- "$overlay" > "$installed"
 }
 
-# Leave the project as it was when the new container never started.
+# Leave the project as it was when the new container never started. A trap calls this.
+# shellcheck disable=SC2317
 undo_install() {
   [[ -n "${installing:-}" ]] || return 0
   [[ "$(label org.opencontainers.image.revision 2>/dev/null)" != "$revision" ]] || return 0

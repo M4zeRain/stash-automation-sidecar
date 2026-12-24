@@ -198,6 +198,8 @@ class Worker:
                                                        stable_seconds=self.stable_seconds)
             if not stable:
                 raise Deferred('waiting for stable media')
+            if self.moves is not None and self.moves.awaits_caption(job.path):
+                raise Deferred("waiting for the video's earlier caption")
             policy = self.config.caption_policy
             if policy is None and subtitle_files.existing_caption(fd, video):
                 return None if self.has_owned_output(video, fd, initial) else 'existing_external_caption'

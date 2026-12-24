@@ -69,6 +69,11 @@ class MoveLog:
         ends += [end for found in self.found.values() for end in (found.old_video, found.video)]
         return any(path == end or path.startswith(end + os.sep) for end in ends)
 
+    def awaits_caption(self, path):
+        """Whether a search found this video, but its caption has not had time to follow."""
+        cutoff = time.monotonic() - self.settle_seconds
+        return any(found.video == path and found.since > cutoff for found in self.found.values())
+
     def took_name(self, path):
         """Whether the file that has this name now got it through a remembered rename."""
         taken = any(found.video == path for found in self.found.values())
