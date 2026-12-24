@@ -79,6 +79,17 @@ class Config:
         )
 
 
+def sample_starts(duration, attempt):
+    """Choose up to three 30-second samples that do not overlap, starting elsewhere on each retry."""
+    first = (0.1, 0.5, 0)[(attempt - 1) % 3]
+    starts = []
+    for fraction in (first, 0.5, 0.8, 0.1):
+        start = max(0, min(duration - 30, duration * fraction))
+        if len(starts) < 3 and all(abs(start - other) >= 30 for other in starts):
+            starts.append(start)
+    return starts
+
+
 class Deferred(RuntimeError):
     pass
 
@@ -235,14 +246,7 @@ class Worker:
         with TemporaryDirectory(prefix='stash-subtitle-') as scratch:
             scratch = Path(scratch)
             if language is None:
-                sample = scratch / 'sample.wav'
-                sample_start = max(0, min(duration - 30, duration * (0.1, 0.5, 0)[(job.attempts - 1) % 3]))
-                subgen_client.extract(source, sample, track, start=sample_start, duration=30)
-                self.check_source(video, fd, initial)
-                self.check_admission()
-                if eligible is not None:
-                    self.renew(job, subgen_client.DETECT_TIMEOUT)
-                language = self.request_inference(job, self.subgen.detect, sample)
+                language = self.detect_language(job, video, fd, initial, source, track, duration, scratch)
                 subtitle_queue.record_language(self.db, job, language)
             spoken = language_code(language) if eligible is not None else language
             policy = self.config.caption_policy
@@ -279,6 +283,37 @@ class Worker:
             if not created and empty_result is not None:
                 raise empty_result
             return created
+
+    def detect_language(self, job, video, fd, initial, source, track, duration, scratch):
+        """Return the spoken language, confirming anything but English with samples from elsewhere.
+
+        Whisper can report an unrelated language for music or silence, and Subgen does not return its confidence.
+        """
+        heard = []
+        for index, start in enumerate(sample_starts(duration, job.attempts)):
+            sample = scratch / f'sample-{index}.wav'
+            self.renew(job, subgen_client.EXTRACT_TIMEOUT + subgen_client.DETECT_TIMEOUT)
+            subgen_client.extract(source, sample, track, start=start, duration=30)
+            self.check_source(video, fd, initial)
+            self.check_admission()
+            try:
+                language = self.request_inference(job, self.subgen.detect, sample)
+            except subgen_client.SubgenTimeout:
+                raise
+            except subgen_client.SubgenError:
+                if not heard:
+                    raise
+                continue
+            confirmed = language in heard or (not heard and language == 'en')
+            heard.append(language)
+            if confirmed:
+                break
+        else:
+            language = heard[0]
+        if len(heard) > 1:
+            log.info('Language samples for file %s: %s; using %s', job.file_id, ', '.join(heard), language)
+        self.renew(job, subgen_client.EXTRACT_TIMEOUT + self.config.asr_timeout)
+        return language
 
     def request_inference(self, job, submit, *args):
         if not subtitle_queue.inference_started(self.db, job, time.time()):
