@@ -219,6 +219,58 @@ those samples. When no two samples agree on a language, `agreed` is `false`.
 This is often a sign of noise, music, or little speech. The last line counts the
 results. Select videos with `--language` or `--file-id`.
 
+## Regenerate selected subtitles
+
+`regenerate` replaces captions that the sidecar generated, for example after
+`check-language` hears a different language than the one recorded. Select each
+video by its Stash file ID. Without `--apply`, the command only previews.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance regenerate --file-id 123 --file-id 456
+```
+
+Each line shows `eligible` or the reason the file is refused.
+
+| Reason | Meaning |
+| --- | --- |
+| `not_listed` | Stash no longer lists the file, or the ID is wrong. |
+| `not_finished` | The subtitle job has not finished. Use `requeue` for failed or skipped jobs. |
+| `backfill_disabled` | The file is a backfill job and backfill is off, so no new caption would be made. |
+| `no_generated_caption` | The sidecar has no record of an English caption that it published for this video. |
+| `caption_edited_or_missing` | The caption was edited, replaced or deleted after the sidecar published it. |
+| `other_caption_present` | Another caption, or another video with the same name, would block a new one. |
+| `media_unavailable` | The video or its folder could not be read, or changed during the command. |
+
+To apply, pause all subtitle work and wait for `status` to report `paused` with
+no staged outputs.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance pause all
+docker compose exec -T stash-automation python -m subtitle_maintenance status
+docker compose exec -T stash-automation python -m subtitle_maintenance regenerate --file-id 123 --apply
+docker compose exec -T stash-automation python -m subtitle_maintenance resume
+```
+
+The command backs up the SQLite database, saves the old caption in the state
+database, removes its file, and queues the video. After you resume, the worker
+detects the language again and generates a new caption. The video has no
+generated caption until then. Backfill videos still wait for the configured
+interval between requests.
+
+To put the old caption back, pause all work again and use `restore-caption`. It
+also previews unless you add `--apply`.
+
+```sh
+docker compose exec -T stash-automation python -m subtitle_maintenance restore-caption --file-id 123 --apply
+```
+
+A result of `staged` means the worker will publish the caption at its
+next check, about 15 seconds later, even while paused. The caption being replaced is saved first, so
+running the command again swaps the two. Restore never replaces an edited or
+external caption. It also refuses with `video_changed` when the video's content
+changed after the caption was saved, and with `no_saved_caption` when there is
+nothing to restore.
+
 ## Troubleshooting
 
 - Check `docker compose logs --tail 100 stash-automation` for the

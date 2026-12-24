@@ -70,6 +70,15 @@ def initialize(db):
     ''')
     if 'caption_language' not in {row[1] for row in db.execute('PRAGMA table_info(subtitle_outputs)')}:
         db.execute('ALTER TABLE subtitle_outputs ADD COLUMN caption_language TEXT')
+    db.execute('''
+        CREATE TABLE IF NOT EXISTS subtitle_saved (
+            file_id TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            payload BLOB NOT NULL,
+            video_identity TEXT NOT NULL,
+            PRIMARY KEY (file_id, digest)
+        )
+    ''')
 
 
 def discover(db, scenes, roots, *, now, backfill):
