@@ -1,4 +1,5 @@
 from contextlib import closing
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -201,6 +202,133 @@ class SubtitleMoveTests(unittest.TestCase):
                     Path(video), fd, subtitle_files.signature(fd, Path(video).name)))
         self.assertTrue(self.caption.exists())
         self.assertTrue(other.with_suffix('.en.srt').exists())
+
+    def captions(self):
+        return {path.name: path.read_bytes() for path in self.root.rglob('*.srt')}
+
+    def test_captions_follow_videos_renamed_in_a_chain(self):
+        """Episode 2 becomes 3, then 1 becomes 2, in either order of their records."""
+        for first, second in (('a', 'b'), ('z', 'y')):
+            with self.subTest(first=first):
+                one, two, three = (self.folder / f'{name}.mp4' for name in (first, second, f'{second}-last'))
+                self.publish(one, first.encode())
+                self.publish(two, second.encode())
+                wanted = self.tracked()[str(two)], self.tracked()[str(one)]
+                inodes = [Path(path).stat().st_ino for path in wanted]
+                self.move(two, three)
+                self.move(one, two)
+                self.worker.run_once()
+                followed = [video.with_suffix('.en.srt') for video in (three, two)]
+                self.assertEqual([path.stat().st_ino for path in followed], inodes)
+                self.assertEqual([self.tracked()[str(video)] for video in (three, two)], [str(p) for p in followed])
+                self.assertFalse(one.with_suffix('.en.srt').exists())
+
+    def test_caption_follows_when_a_video_without_one_takes_the_name(self):
+        other = self.folder / 'other.mp4'
+        other.write_bytes(b'another fixture')
+        self.move(self.video, self.folder / 'new.mp4')
+        self.move(other, self.video)
+        self.worker.run_once()
+        self.assertEqual(self.tracked(), {str(self.folder / 'new.mp4'): str(self.folder / 'new.en.srt')})
+        self.assertFalse(self.caption.exists())
+
+    def restart(self):
+        self.moves = subtitle_moves.MoveLog(0)
+        self.watcher = automation.Handler(moves=self.moves)
+        self.worker = subtitle_worker.Worker(
+            self.db, self.media, self.worker.config, self.admission, self.subgen, Event(), stable_seconds=0,
+            cleanup_grace=300, on_caption_removed=self.on_caption_removed, moves=self.moves,
+        )
+
+    def test_caption_follows_a_rename_the_sidecar_missed(self):
+        target = self.root / 'elsewhere'
+        target.mkdir()
+        self.video.rename(target / 'new.mp4')
+        with self.db:
+            self.db.execute('UPDATE subtitle_outputs SET missing_since=1')
+        self.restart()
+        self.worker.run_once()
+        self.assertEqual(self.tracked(), {str(target / 'new.mp4'): str(target / 'new.en.srt')})
+        self.assertEqual(self.captions(), {'new.en.srt': SRT})
+
+    def test_caption_in_a_folder_renamed_while_stopped_is_found(self):
+        target = self.root / 'renamed'
+        self.folder.rename(target)
+        (target / 'old.mp4').rename(target / 'new.mp4')
+        self.restart()
+        self.worker.run_once()
+        self.assertEqual(self.tracked(), {str(target / 'new.mp4'): str(target / 'new.en.srt')})
+        self.assertEqual(self.captions(), {'new.en.srt': SRT})
+
+    def test_a_chain_renamed_while_stopped_is_followed(self):
+        two, three = self.folder / 'two.mp4', self.folder / 'three.mp4'
+        self.publish(two, b'second fixture')
+        inodes = [path.with_suffix('.en.srt').stat().st_ino for path in (two, self.video)]
+        two.rename(three)
+        self.video.rename(two)
+        self.restart()
+        self.worker.run_once()
+        self.assertEqual([path.with_suffix('.en.srt').stat().st_ino for path in (three, two)], inodes)
+
+    def test_a_missed_rename_and_a_later_one_take_over_a_name(self):
+        """The search must not be replayed together with renames that the watcher reported."""
+        two, three = self.folder / 'two.mp4', self.folder / 'three.mp4'
+        self.publish(two, b'second fixture')
+        inodes = [path.with_suffix('.en.srt').stat().st_ino for path in (two, self.video)]
+        two.rename(three)
+        self.restart()
+        self.move(self.video, two)
+        self.worker.run_once()
+        self.assertEqual([path.with_suffix('.en.srt').stat().st_ino for path in (three, two)], inodes)
+        self.assertEqual(self.tracked(), {str(path): str(path.with_suffix('.en.srt')) for path in (three, two)})
+
+    def test_videos_swapped_while_stopped_keep_every_caption(self):
+        other = self.folder / 'other.mp4'
+        self.publish(other, b'another fixture')
+        self.video.rename(self.folder / 'spare')
+        other.rename(self.video)
+        (self.folder / 'spare').rename(other)
+        self.restart()
+        self.worker.run_once()
+        self.pass_time(10**10, 10**10 + 300, 10**10 + 600)
+        self.assertEqual(len(self.captions()), 2)
+
+    def test_a_rename_during_the_search_is_followed_to_its_end(self):
+        found, final = self.folder / 'found.mp4', self.folder / 'final.mp4'
+        self.video.rename(found)
+        self.restart()
+        original = subtitle_moves.search
+
+        def search(roots):
+            result = original(roots)
+            self.move(found, final)
+            return result
+
+        with patch.object(subtitle_moves, 'search', search):
+            self.worker.recover_moves()
+        self.worker.run_once()
+        self.assertEqual(self.tracked(), {str(final): str(final.with_suffix('.en.srt'))})
+
+    def test_the_search_waits_for_the_media_and_needs_one_match(self):
+        self.video.rename(self.folder / 'new.mp4')
+        os.link(self.folder / 'new.mp4', self.folder / 'copy.mp4')
+        self.restart()
+        self.sentinel.unlink()
+        self.worker.run_once()
+        self.sentinel.touch()
+        self.worker.run_once()
+        self.assertEqual(self.tracked(), {str(self.video): str(self.caption)})
+        (self.folder / 'copy.mp4').unlink()
+        self.sentinel.unlink()
+        self.worker.run_once()
+        self.sentinel.touch()
+        self.worker.run_once()
+        self.assertEqual(self.tracked(), {str(self.folder / 'new.mp4'): str(self.folder / 'new.en.srt')})
+
+    def test_the_library_is_not_searched_without_a_missing_video(self):
+        self.restart()
+        with patch.object(subtitle_moves, 'search', side_effect=AssertionError):
+            self.worker.run_once()
 
     def test_cleanup_waits_for_moves_to_settle(self):
         self.moves.settle_seconds = 120

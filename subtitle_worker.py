@@ -115,15 +115,18 @@ class Worker:
         self.on_caption_removed = on_caption_removed
         self.owner = owner
         self.moves = moves
+        self.watched = False
 
     def run_once(self):
         if self.stop.is_set():
             return
         if not self.media.available():
+            self.watched = False
             if self.config.cleanup_mode != 'off':
                 with self.db:
                     self.db.execute('UPDATE subtitle_outputs SET missing_since=NULL WHERE missing_since IS NOT NULL')
             return
+        self.recover_moves()
         self.follow_moves()
         self.maintain_outputs()
         if self.owner is not None:
@@ -378,6 +381,12 @@ class Worker:
         self.media.check_directory(video.parent, fd)
         if subtitle_files.signature(fd, video.name) != initial:
             raise Deferred('media changed during subtitle generation')
+
+    def recover_moves(self):
+        """Renames are not reported while the sidecar is stopped or the media is unavailable."""
+        if self.moves is not None and not self.watched:
+            subtitle_moves.recover(self.db, self.media, self.moves)
+            self.watched = self.media.available()
 
     def follow_moves(self):
         if self.moves is not None:
