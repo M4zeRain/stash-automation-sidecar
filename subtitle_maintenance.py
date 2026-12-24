@@ -136,6 +136,17 @@ def check_languages(db, **selection):
             print(json.dumps(record), flush=True)
 
 
+def check_speech(db, **selection):
+    from automation import MEDIA_SENTINEL, ROOTS
+    from subtitle_files import Media
+    import subtitle_speech
+    from subtitle_worker import Config
+
+    for record in subtitle_speech.check_finished(db, Media(ROOTS, MEDIA_SENTINEL), Config.from_env().max_duration,
+                                                 **selection):
+        print(json.dumps(record), flush=True)
+
+
 def replace_captions(db, db_path, args):
     from automation import MEDIA_SENTINEL, ROOTS
     from subtitle_files import Media
@@ -181,6 +192,11 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     check.add_argument('--language', type=str.lower, help='match a stored detected language code')
     check.add_argument('--file-id', action='append', default=[])
     check.add_argument('--limit', type=int, help='check at most this many videos')
+    speech = actions.add_parser('check-speech', help='measure speech in finished videos without changing anything')
+    speech.add_argument('--language', type=str.lower, help='match a stored detected language code')
+    speech.add_argument('--file-id', action='append', default=[])
+    speech.add_argument('--all', action='store_true', help='check every finished video')
+    speech.add_argument('--limit', type=int, help='check at most this many videos')
     replacing = ('regenerate', 'restore-caption')
     for name, summary in (('regenerate', 'preview or replace selected generated captions'),
                           ('restore-caption', 'preview or put back the caption that regenerate replaced')):
@@ -193,6 +209,11 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     args = parser.parse_args(argv)
     if args.action == 'jobs' and not (args.status or args.language):
         jobs.error('provide --status or --language')
+    if args.action == 'check-speech':
+        if not (args.language or args.file_id or args.all):
+            speech.error('provide --language, --file-id or --all')
+        if args.limit is not None and args.limit < 1:
+            speech.error('--limit must be at least 1')
     if args.action == 'check-language':
         if not (args.language or args.file_id):
             check.error('provide --language or --file-id')
@@ -233,6 +254,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                 return
             if args.action in replacing:
                 replace_captions(db, db_path, args)
+                return
+            if args.action == 'check-speech':
+                check_speech(db, language=args.language, file_ids=args.file_id, limit=args.limit)
                 return
             if args.action == 'check-language':
                 check_languages(db, language=args.language, file_ids=args.file_id, limit=args.limit)

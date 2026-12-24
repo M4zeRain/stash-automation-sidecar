@@ -3,6 +3,7 @@ certifi==2026.11.20
 charset-normalizer==3.5.3
 idna==3.22
 requests==2.34.2
+silero-vad-lite==0.4.0; platform_machine == "x86_64"
 tzdata==2026.6
 urllib3==2.8.1
 watchdog==6.0.0
