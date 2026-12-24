@@ -28,14 +28,24 @@ def being_processed(db, file_id):
     return db.execute("SELECT 1 FROM subtitle_jobs WHERE file_id=? AND status='running'", (file_id,)).fetchone() is not None
 
 
-def held(db, file_id, action):
-    """Regenerating removes the old caption first, so keep it until the video can be processed."""
-    if action != 'regenerate':
-        return False
+def rediscovered(db, file_id):
+    """A renamed video is queued again until the worker finds its caption. Until then nothing can be removed."""
+    return db.execute('''
+        SELECT 1 FROM subtitle_jobs JOIN subtitle_outputs ON video_path=path AND published=1
+        WHERE file_id=? AND listed=1 AND status='pending' LIMIT 1
+    ''', (file_id,)).fetchone() is not None
+
+
+def paused(db, file_id):
     return db.execute('''
         SELECT 1 FROM settings WHERE key='subtitle_pause' AND (value='all'
             OR (value='backfill' AND EXISTS (SELECT 1 FROM subtitle_jobs WHERE file_id=? AND backfill=1)))
     ''', (file_id,)).fetchone() is not None
+
+
+def held(db, file_id, action):
+    """Regenerating removes the old caption first, so keep it until the video can be processed."""
+    return action == 'regenerate' and paused(db, file_id)
 
 
 def add(db, media, policy, file_id, action, *, now):
@@ -55,7 +65,7 @@ def add(db, media, policy, file_id, action, *, now):
     return None
 
 
-def current(db, file_id, now):
+def current(db, media, policy, file_id, now):
     """Describe a waiting request, or one that failed in the last day."""
     row = db.execute('SELECT action, finished_at, result FROM subtitle_requests WHERE file_id=?', (file_id,)).fetchone()
     if row is None:
@@ -63,10 +73,13 @@ def current(db, file_id, now):
     action, finished_at, result = row
     if result is not None:
         return dict(action=action, reason=result, waits_for=None) if finished_at > now - KEEP_SECONDS else None
-    if held(db, file_id, action):
+    settling = action != 'restore' and rediscovered(db, file_id)
+    if held(db, file_id, action) or (settling and paused(db, file_id)):
         waits_for = 'pause'
     elif db.execute("SELECT 1 FROM subtitle_jobs WHERE status='running' AND lease_until>? LIMIT 1", (now,)).fetchone():
         waits_for = 'video'
+    elif attempt(db, media, policy, file_id, action) == 'media_unavailable':
+        waits_for = 'media'
     else:
         waits_for = 'worker'
     return dict(action=action, reason=None, waits_for=waits_for)
@@ -86,7 +99,7 @@ def finish(db, file_id, action, requested_at, *, now, result):
 
 
 def run(db, media, policy, *, now):
-    """Carry out the waiting requests. A change deletes its own request in the same transaction."""
+    """Carry out the waiting requests. A change ends its own request in the same transaction."""
     changed = False
     rows = db.execute('SELECT file_id, action, requested_at, finished_at FROM subtitle_requests ORDER BY requested_at')
     for file_id, action, requested_at, finished_at in rows.fetchall():
@@ -95,17 +108,20 @@ def run(db, media, policy, *, now):
                 with db:
                     db.execute('DELETE FROM subtitle_requests WHERE file_id=? AND finished_at=?', (file_id, finished_at))
             continue
-        if held(db, file_id, action) or being_processed(db, file_id):
+        if (held(db, file_id, action) or being_processed(db, file_id)
+                or (action != 'restore' and rediscovered(db, file_id))):
             continue
         try:
-            result = attempt(db, media, policy, file_id, action, apply=True, in_worker=True)
+            result = attempt(db, media, policy, file_id, action, apply=True, requested_at=requested_at)
+        except subtitle_regenerate.RequestWithdrawn:
+            continue
         except Exception:
             log.exception('Subtitle request failed: %s for file %s', action, file_id)
             result = 'failed'
         if result in DONE:
             log.info('Subtitle request done: %s for file %s', action, file_id)
             changed = True
-        elif media.available():
+        elif result != 'media_unavailable':  # A renamed video is found again after Stash has scanned it.
             log.warning('Subtitle request refused: %s for file %s: %s', action, file_id, result)
             finish(db, file_id, action, requested_at, now=now, result=result)
     return changed

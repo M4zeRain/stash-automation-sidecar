@@ -51,6 +51,7 @@
   const WAITS_FOR = {
     video: "after the current video",
     pause: "when subtitle work is resumed",
+    media: "when the video can be found",
     worker: "in a moment",
   };
   const REFUSALS = {
@@ -453,40 +454,51 @@
       return () => observer.disconnect();
     }, []);
 
-    // Only the newest answer counts, so that a slow refresh cannot undo what a button just showed.
-    const turn = React.useRef(0);
-    const refresh = async () => {
-      const mine = ++turn.current;
-      const result = await askFiles(files.map((file) => file.id));
-      if (mine === turn.current) setAnswer(result);
-    };
+    // Refreshes never overlap. One that a button overtook is repeated, so that it cannot show an older state.
+    const live = React.useRef({ open: false, refreshing: false, changes: 0 }).current;
+    async function refresh() {
+      if (live.refreshing) return;
+      live.refreshing = true;
+      let result, changes;
+      do {
+        changes = live.changes;
+        result = await askFiles(files.map((file) => file.id));
+      } while (live.open && changes !== live.changes);
+      live.refreshing = false;
+      if (!live.open) return;
+      // Keep the last known state on the page during an outage.
+      setAnswer((previous) => (result.ok
+        ? { data: result.data, enabled: result.enabled, problem: null } : { ...previous, problem: result }));
+    }
 
     React.useEffect(() => {
+      live.open = open;
       if (open) refresh();
       return () => {
-        turn.current += 1;
+        live.open = false;
       };
     }, [open]);
 
-    // Follow requests and running work while the tab is open.
+    // Follow requests, running work, and outages while the tab is open.
     React.useEffect(() => {
       if (!open || !answer) return;
-      const records = answer.ok ? Object.values(answer.data) : [];
+      const records = Object.values(answer.data || {});
       const waiting = records.some((record) => record.request && !record.request.reason);
-      if (!waiting && !records.some((record) => ["pending", "running"].includes(record.state))) return;
+      const working = records.some((record) => ["pending", "running"].includes(record.state));
+      if (!answer.problem && !waiting && !working) return;
       const timer = setInterval(() => {
         if (!document.hidden) refresh();
-      }, waiting ? REQUEST_REFRESH_MS : REFRESH_MS);
+      }, waiting && !answer.problem ? REQUEST_REFRESH_MS : REFRESH_MS);
       return () => clearInterval(timer);
     }, [open, answer]);
 
     // Resolves to the failed answer, or to nothing.
     async function update(id, action) {
-      const mine = ++turn.current;
+      live.changes += 1;
       const result = await ask({ operation: "request", id, action });
-      if (mine !== turn.current) return result.ok ? null : result;
+      live.changes += 1;
       if (!result.ok) {
-        refresh();
+        if (live.open) refresh();
         return result;
       }
       setAnswer((previous) => ({ ...previous, data: { ...previous.data, [id]: result.data.files[0] } }));
@@ -496,9 +508,10 @@
 
     return h("section", { ref: section, className: "stash-automation-scene" },
       h("h5", null, "Subtitles"),
-      !answer ? h(Loading) : !answer.ok ? h(Problem, { result: answer })
-        : h("ul", { className: "stash-automation-jobs" }, files.map((file) =>
-          h(FileState, { key: file.id, file, record: answer.data[file.id], enabled: answer.enabled, update }))));
+      !answer && h(Loading),
+      answer?.problem && h(Problem, { result: answer.problem }),
+      answer?.data && h("ul", { className: "stash-automation-jobs" }, files.map((file) =>
+        h(FileState, { key: file.id, file, record: answer.data[file.id], enabled: answer.enabled, update }))));
   }
 
   // Register each part on its own, so that a change in Stash can only break that part.

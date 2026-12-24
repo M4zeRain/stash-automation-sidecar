@@ -61,14 +61,16 @@ writes to the new table.
 `subtitle_requests` holds one request per file: action, time, and for a failed
 request its end time and reason. A new request replaces the earlier one. A finished
 request is deleted in the same transaction that changes the queue, so a restart
-does not repeat it. Older releases ignore the table, so a rollback needs no step.
+does not repeat it. A request that was cancelled or replaced in the meantime is not
+carried out. Older releases ignore the table, so a rollback needs no step.
 
 The worker handles requests every 15 seconds before it claims a job. An error in one
 request is recorded for that request and does not stop the others or the queue. If
-the media storage is unavailable, requests wait.
+the media storage is unavailable, or a renamed video has not been found again yet,
+requests wait.
 
 `/v1/files` adds two fields to each file: `actions`, and `request` with the action,
-its reason if it failed, and what it waits for (`video`, `pause`, or `worker`). The
+its reason if it failed, and what it waits for (`video`, `pause`, `media`, or `worker`). The
 API version stays 1, because older plugins ignore the new fields and newer plugins
 show no buttons without them.
 

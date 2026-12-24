@@ -128,7 +128,7 @@ def files(db, media, file_ids, *, manage=False, policy=None):
             records.append(dict(file_id=file_id, state='not_monitored'))
             continue
         saved = db.execute('SELECT 1 FROM subtitle_saved WHERE file_id=? LIMIT 1', (file_id,)).fetchone()
-        request = subtitle_requests.current(db, file_id, time.time()) if manage else None
+        request = subtitle_requests.current(db, media, policy, file_id, time.time()) if manage else None
         waiting = request is not None and request['reason'] is None
         actions = subtitle_requests.available(db, media, policy, file_id) if manage and not waiting else []
         records.append(dict(job_record(row, caption_dates(db, [row[1]])), captions=list(captions(db, media, row[1])),

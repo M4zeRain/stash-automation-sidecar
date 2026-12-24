@@ -19,6 +19,14 @@ from subtitle_requeue import backup_state, require_quiet
 ELIGIBLE = 'eligible'
 
 
+class CaptionInTheWay(Exception):
+    pass
+
+
+class RequestWithdrawn(Exception):
+    """The plugin's request was cancelled or replaced before it was carried out."""
+
+
 class Target(NamedTuple):
     video: Path
     signature: str
@@ -39,7 +47,19 @@ def generated_output(db, video):
     return subtitle_files.Output(*row) if row else None
 
 
-def regenerate_target(db, fd, policy, video):
+def present(fd, output):
+    return Path(output.caption_path).name in os.listdir(fd)
+
+
+def removable(db, fd, file_id, output):
+    """The caption is unedited, or an interrupted change has saved a copy and deleted the file already."""
+    if present(fd, output):
+        return subtitle_files.owned(fd, Path(output.caption_path).name, output)
+    return db.execute('SELECT 1 FROM subtitle_saved WHERE file_id=? AND digest=?',
+                      (file_id, output.digest)).fetchone() is not None
+
+
+def regenerate_target(db, fd, policy, file_id, video):
     signature = subtitle_files.signature(fd, video.name)
     if signature is None:
         return 'media_unavailable', None
@@ -47,7 +67,7 @@ def regenerate_target(db, fd, policy, video):
     if output is None:
         return 'no_generated_caption', None
     caption = Path(output.caption_path)
-    if not subtitle_files.owned(fd, caption.name, output):
+    if not removable(db, fd, file_id, output):
         return 'caption_edited_or_missing', None
     # Any caption that satisfies the worker would stop it from generating a new one.
     if policy is None:
@@ -101,26 +121,50 @@ def read_caption(fd, output):
     return payload
 
 
-def end_request(db, file_id, action):
-    """Drop the plugin's request in the transaction that carries it out, so that a restart cannot repeat it."""
-    db.execute('DELETE FROM subtitle_requests WHERE file_id=? AND action=? AND result IS NULL', (file_id, action))
+def save_current(db, fd, file_id, target):
+    """Save the caption before it is removed. An interrupted change can have done both already."""
+    if present(fd, target.output):
+        save(db, file_id, read_caption(fd, target.output), target.signature)
 
 
-def remove_caption(db, media, fd, file_id, target, action, *, skip_reason=None, in_worker=False):
-    """Remove a saved caption, then queue its job again or record why it stays without one.
+def begin(db, file_id, action, requested_at):
+    """Start the transaction for one change, and end the plugin's request in it.
 
-    Other callers need paused work. The worker has no running job while it does this.
+    That way a restart cannot repeat a request, and a cancelled one is not carried out. Without
+    requested_at the caller is a maintenance command, which needs paused work. The worker has no
+    running job while it handles requests.
     """
+    db.execute('BEGIN IMMEDIATE')
+    if requested_at is None:
+        require_quiet(db, staged=False)
+        db.execute('DELETE FROM subtitle_requests WHERE file_id=? AND action=? AND result IS NULL', (file_id, action))
+        return
+    ended = db.execute('''
+        DELETE FROM subtitle_requests WHERE file_id=? AND action=? AND requested_at=? AND result IS NULL
+    ''', (file_id, action, requested_at))
+    if not ended.rowcount:
+        raise RequestWithdrawn
+
+
+def unlink_caption(db, media, fd, target):
+    """Delete a caption and its record in the caller's transaction."""
     output = target.output
     name = Path(output.caption_path).name
+    removed = db.execute('DELETE FROM subtitle_outputs WHERE caption_path=? AND staging_name=? AND published=1',
+                         (output.caption_path, output.staging_name))
+    media.check_directory(target.video.parent, fd)
+    exists = present(fd, output)
+    if not removed.rowcount or (exists and not subtitle_files.owned(fd, name, output)):
+        raise subtitle_files.MediaUnavailable('Generated caption changed')
+    if exists:
+        os.unlink(name, dir_fd=fd)
+        os.fsync(fd)
+
+
+def remove_caption(db, media, fd, file_id, target, action, requested_at, *, skip_reason=None):
+    """Remove a saved caption, then queue its job again or record why it stays without one."""
     with db:
-        db.execute('BEGIN IMMEDIATE')
-        if not in_worker:
-            require_quiet(db, staged=False)
-        if action != 'restore':
-            end_request(db, file_id, action)  # Restoring still has to stage the other caption.
-        removed = db.execute('DELETE FROM subtitle_outputs WHERE caption_path=? AND staging_name=? AND published=1',
-                             (output.caption_path, output.staging_name))
+        begin(db, file_id, action, requested_at)
         if skip_reason is None:
             reset = db.execute('''
                 UPDATE subtitle_jobs SET status='pending', attempts=0, retry_at=0, lease_until=0, claim_token=NULL,
@@ -134,14 +178,12 @@ def remove_caption(db, media, fd, file_id, target, action, *, skip_reason=None, 
             ''', (skip_reason, file_id, str(target.video)))
             # Stash drops a missing caption when it scans the folder.
             queue(db, 'caption_scan', str(target.video.parent), commit=False)
-        media.check_directory(target.video.parent, fd)
-        if not (removed.rowcount and reset.rowcount and subtitle_files.owned(fd, name, output)):
-            raise subtitle_files.MediaUnavailable('Generated caption or its video changed')
-        os.unlink(name, dir_fd=fd)
-        os.fsync(fd)
+        if not reset.rowcount:
+            raise subtitle_files.MediaUnavailable('The video changed')
+        unlink_caption(db, media, fd, target)
 
 
-def regenerate(db, media, policy, file_id, *, apply=False, in_worker=False):
+def regenerate(db, media, policy, file_id, *, apply=False, requested_at=None):
     job = listed_job(db, file_id)
     if job is None:
         return 'not_listed'
@@ -153,17 +195,17 @@ def regenerate(db, media, policy, file_id, *, apply=False, in_worker=False):
     video = Path(path)
     try:
         with media.directory(video.parent) as fd:
-            result, target = regenerate_target(db, fd, policy, video)
+            result, target = regenerate_target(db, fd, policy, file_id, video)
             if target is None or not apply:
                 return result
-            save(db, file_id, read_caption(fd, target.output), target.signature)
-            remove_caption(db, media, fd, file_id, target, 'regenerate', in_worker=in_worker)
+            save_current(db, fd, file_id, target)
+            remove_caption(db, media, fd, file_id, target, 'regenerate', requested_at)
     except OSError:
         return 'media_unavailable'
     return 'queued'
 
 
-def remove(db, media, file_id, *, little_speech=None, apply=False, in_worker=False):
+def remove(db, media, file_id, *, little_speech=None, apply=False, requested_at=None):
     """Remove a generated caption. little_speech(video, signature) can limit this to videos without speech."""
     job = listed_job(db, file_id)
     if job is None:
@@ -180,7 +222,7 @@ def remove(db, media, file_id, *, little_speech=None, apply=False, in_worker=Fal
             output = generated_output(db, video)
             if output is None:
                 return 'no_generated_caption'
-            if not subtitle_files.owned(fd, Path(output.caption_path).name, output):
+            if not removable(db, fd, file_id, output):
                 return 'caption_edited_or_missing'
             if little_speech is not None:
                 # An embedded track was extracted rather than transcribed, so it was not invented.
@@ -191,8 +233,8 @@ def remove(db, media, file_id, *, little_speech=None, apply=False, in_worker=Fal
             if not apply:
                 return ELIGIBLE
             target = Target(video, signature, output)
-            save(db, file_id, read_caption(fd, output), signature)
-            remove_caption(db, media, fd, file_id, target, 'remove', in_worker=in_worker,
+            save_current(db, fd, file_id, target)
+            remove_caption(db, media, fd, file_id, target, 'remove', requested_at,
                            skip_reason='caption_removed' if little_speech is None else 'little_speech')
     except OSError:
         return 'media_unavailable'
@@ -201,7 +243,7 @@ def remove(db, media, file_id, *, little_speech=None, apply=False, in_worker=Fal
     return 'removed'
 
 
-def restore(db, media, file_id, *, apply=False, in_worker=False):
+def restore(db, media, file_id, *, apply=False, requested_at=None):
     job = listed_job(db, file_id)
     if job is None:
         return 'not_listed'
@@ -212,23 +254,27 @@ def restore(db, media, file_id, *, apply=False, in_worker=False):
             if target is None or not apply:
                 return result
             if target.output is not None:
-                save(db, file_id, read_caption(fd, target.output), target.signature)
+                save_current(db, fd, file_id, target)
                 # Keep the wanted copy newest, so that repeating an interrupted restore selects it again.
                 save(db, file_id, target.payload, target.signature)
-                remove_caption(db, media, fd, file_id, target, 'restore', in_worker=in_worker)
-            if not in_worker:
-                require_quiet(db, staged=False)
-            # The worker publishes staged captions even while paused. Publishing here as well could race with it.
-            if subtitle_files.stage(db, media, fd, video, target.signature, target.payload, language='en') is None:
-                return 'other_caption_present'
+            with db:
+                begin(db, file_id, 'restore', requested_at)
+                if target.output is not None:
+                    unlink_caption(db, media, fd, target)
+                # The worker publishes staged captions even while paused. Publishing here as well could race with it.
+                output = subtitle_files.prepare(media, fd, video, target.signature, target.payload, language='en')
+                if output is None or not subtitle_files.insert_staged(db, output, target.payload):
+                    raise CaptionInTheWay
+                finished = db.execute('''
+                    UPDATE subtitle_jobs SET status='finished', retry_at=0, skip_reason=NULL, last_error=NULL
+                    WHERE file_id=? AND path=?
+                ''', (file_id, str(video)))
+                if not finished.rowcount:
+                    raise subtitle_files.MediaUnavailable('The video changed')
+    except CaptionInTheWay:
+        return 'other_caption_present'
     except OSError:
         return 'media_unavailable'
-    with db:
-        end_request(db, file_id, 'restore')
-        db.execute('''
-            UPDATE subtitle_jobs SET status='finished', retry_at=0, skip_reason=NULL, last_error=NULL
-            WHERE file_id=? AND path=?
-        ''', (file_id, str(video)))
     return 'staged'
 
 

@@ -161,31 +161,137 @@ class SubtitleRequestTests(test_subtitle_regenerate.CaptionFixture):
         self.worker.run_once()
         self.assertFalse(self.caption().exists())
 
-    def test_the_request_ends_together_with_the_change(self):
-        """A restart right after the change must not repeat it."""
-        self.add_finished()
-        for action, run in (('remove', subtitle_regenerate.remove), ('restore', subtitle_regenerate.restore)):
-            self.assertIsNone(self.add(action))
-            run(self.db, self.media, '1', apply=True, in_worker=True)
-            self.assertEqual(self.rows(), [])
-        self.worker.run_once()
-        self.add('regenerate')
-        subtitle_regenerate.regenerate(self.db, self.media, None, '1', apply=True, in_worker=True)
-        self.assertEqual(self.rows(), [])
+    def interrupt(self, name):
+        """Stop the worker right after a transaction that contains this SQL has been committed."""
+        class Interrupted(BaseException):
+            pass
 
-    def test_a_newer_request_survives_the_one_being_carried_out(self):
+        seen = []
+        self.db.set_trace_callback(lambda sql: seen.append(sql))
+        self.addCleanup(self.db.set_trace_callback, None)
+
+        class Stopping:
+            """A connection that stops at the first commit after the SQL was run."""
+            def __init__(self, db):
+                self.db = db
+
+            def __getattr__(self, attribute):
+                return getattr(self.db, attribute)
+
+            def __enter__(self):
+                return self.db.__enter__()
+
+            def __exit__(self, *error):
+                result = self.db.__exit__(*error)
+                if error[0] is None and any(name in sql for sql in seen):
+                    raise Interrupted
+                return result
+
+        self.worker.db = Stopping(self.db)
+        with self.assertRaises(Interrupted):
+            self.worker.run_once()
+        self.worker.db = self.db
+
+    def test_an_interrupted_restore_is_not_repeated(self):
         self.add_finished()
         self.add('remove')
+        self.worker.run_once()
+        self.add('restore')
+        self.interrupt('INSERT OR REPLACE INTO subtitle_outputs')
+        self.assertEqual((self.job()[0], self.rows()), ('finished', []))
+        self.worker.run_once()
+        self.assertEqual(self.caption().read_bytes(), OLD)
+        self.assertEqual(self.record()['actions'], ['remove', 'regenerate'])
+
+    def test_an_interrupted_swap_is_not_repeated(self):
+        self.add_finished()
+        self.add('regenerate')
+        with self.hold_jobs():
+            self.worker.run_once()
+        self.replace_caption(NEW)
+        self.add('restore')
+        self.interrupt('INSERT OR REPLACE INTO subtitle_outputs')
+        self.worker.run_once()
+        self.assertEqual(self.caption().read_bytes(), OLD)
+        self.assertEqual((self.job()[0], self.rows()), ('finished', []))
+
+    def test_a_change_interrupted_after_the_file_is_gone_is_completed(self):
+        for action, result in (('remove', ('skipped', 'caption_removed')), ('regenerate', ('pending', None))):
+            with self.subTest(action):
+                self.add_finished(action)
+                self.add(action, action)
+                with (patch.object(subtitle_regenerate.os, 'fsync', side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    self.worker.run_once()
+                self.assertFalse(self.caption(action).exists())
+                self.assertEqual(self.job(action)[0], 'finished')
+                with self.hold_jobs():
+                    self.worker.run_once()
+                self.assertEqual((self.job(action)[0], self.job(action)[4]), result)
+                self.assertEqual(self.record(action)['actions'], ['restore'])
+        self.assertEqual(self.rows(), [])
+
+    def test_a_deleted_caption_without_a_copy_is_not_removed(self):
+        self.add_finished()
+        self.caption().unlink()
+        self.assertEqual(self.record()['actions'], [])
+
+    def click_during(self, action, click):
+        """Use a button while the worker is carrying out the given action."""
         original = subtitle_regenerate.save
 
-        def click_meanwhile(db, *args):
+        def save(db, *args):
             original(db, *args)
-            with db:
-                db.execute("UPDATE subtitle_requests SET action='regenerate'")
+            if clicks:
+                clicks.pop()()
 
-        with patch.object(subtitle_regenerate, 'save', click_meanwhile):
+        clicks = [click]
+        self.add(action)
+        with patch.object(subtitle_regenerate, 'save', save), self.hold_jobs():
             self.worker.run_once()
+
+    def test_a_request_cancelled_at_the_last_moment_is_not_carried_out(self):
+        self.add_finished()
+        for action in ('remove', 'regenerate'):
+            self.click_during(action, lambda: self.assertIsNone(self.add('cancel')))
+            self.assertTrue(self.caption().exists())
+            self.assertEqual((self.job()[0], self.rows()), ('finished', []))
+        self.add('regenerate')
+        with self.hold_jobs():
+            self.worker.run_once()
+        self.replace_caption(NEW)
+        self.click_during('restore', lambda: self.assertIsNone(self.add('cancel')))
+        self.assertEqual(self.caption().read_bytes(), NEW)
+        self.assertEqual((self.job()[0], self.rows()), ('finished', []))
+
+    def test_a_replaced_request_is_not_carried_out(self):
+        self.add_finished()
+        self.click_during('remove', lambda: self.assertIsNone(self.add('regenerate')))
+        self.assertTrue(self.caption().exists())
         self.assertEqual(self.rows(), [('1', 'regenerate', None)])
+        with self.hold_jobs():
+            self.worker.run_once()
+        self.assertEqual((self.job()[0], self.rows()), ('pending', []))
+
+    def test_a_request_waits_while_a_renamed_video_is_found_again(self):
+        video = self.add_finished()
+        self.add('remove')
+        renamed = video.with_name('renamed.mkv')
+        video.rename(renamed)
+        self.worker.run_once()
+        self.assertEqual(self.record()['request'], dict(action='remove', reason=None, waits_for='media'))
+        self.caption().rename(self.root / 'renamed.en.srt')
+        with self.db:
+            self.db.execute('UPDATE subtitle_outputs SET video_path=?, caption_path=?',
+                            (str(renamed), str(self.root / 'renamed.en.srt')))
+            self.db.execute("UPDATE subtitle_jobs SET path=?, status='pending'", (str(renamed),))
+        with self.hold_jobs():
+            self.worker.run_once()
+        self.assertEqual(self.record()['request']['waits_for'], 'worker')
+        self.worker.run_once()
+        self.worker.run_once()
+        self.assertFalse((self.root / 'renamed.en.srt').exists())
+        self.assertEqual((self.job()[4], self.rows()), ('caption_removed', []))
 
     def test_files_offer_nothing_when_changes_are_off(self):
         self.add_finished()

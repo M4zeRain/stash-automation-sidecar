@@ -267,7 +267,7 @@ class RegenerateTests(CaptionFixture):
         self.add_finished()
         self.regenerate('--apply')
         self.replace_caption(NEW)
-        with patch.object(subtitle_files, 'stage', side_effect=OSError('fixture failure')):
+        with patch.object(subtitle_files, 'insert_staged', side_effect=OSError('fixture failure')):
             self.assertIn('file_id=1 media_unavailable', self.restore('--apply'))
         self.assertIn('file_id=1 staged', self.restore('--apply'))
         self.worker.run_once()
