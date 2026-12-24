@@ -1,0 +1,18 @@
+name: Stash Automation
+description: Shows the subtitle queue and status of the Stash Automation sidecar.
+version: 4.8.0
+url: https://github.com/M4zeRain/stash-automation-sidecar
+exec:
+  - python3
+  - "{pluginDir}/stash_automation.py"
+interface: raw
+ui:
+  javascript:
+    - stash-automation.js
+  css:
+    - stash-automation.css
+settings:
+  address:
+    displayName: Sidecar address
+    description: Address of the sidecar on the Docker network it shares with Stash. Leave empty for http://stash-automation:9998.
+    type: STRING

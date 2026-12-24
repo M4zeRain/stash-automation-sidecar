@@ -18,6 +18,7 @@ fi
 stage=$(mktemp -d -- "$(dirname -- "$destination")/.release-source.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 git -C "$repo" archive --format=tar "$revision" | gzip -n > "$stage/source.tar.gz"
+git -C "$repo" archive --format=tar "$revision" plugin | tar -x -C "$stage"
 cp -- "$scripts/build-release-image.sh" "$scripts/rollout.sh" "$stage/"
 printf '%s\n' "$revision" > "$stage/REVISION"
 cat > "$stage/build-image.sh" <<'BUILD'
@@ -40,7 +41,8 @@ printf '%s\n' "$image_id" > "$id_file"
 mv -fT -- "$id_file" IMAGE_ID
 printf 'Built and verified %s (%s) at %s\n' "$image" "$image_id" "$revision"
 BUILD
-(cd -- "$stage" && sha256sum source.tar.gz REVISION build-release-image.sh build-image.sh rollout.sh > SHA256SUMS)
+(cd -- "$stage" && sha256sum source.tar.gz REVISION build-release-image.sh build-image.sh rollout.sh \
+  plugin/stash-automation/* > SHA256SUMS)
 mv -nT -- "$stage" "$destination"
 if [[ -d "$stage" ]]; then
   printf 'Output already exists: %s\n' "$destination" >&2

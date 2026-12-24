@@ -45,6 +45,7 @@ jobs:
             --security-opt no-new-privileges \
             --user 10001:10001 \
             --mount "type=bind,source=$GITHUB_WORKSPACE/tests,target=/app/tests,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/plugin,target=/app/plugin,readonly" \
             --entrypoint python \
             stash-automation-sidecar:ci -m unittest discover -s tests -v
 
@@ -60,6 +61,9 @@ jobs:
 
       - name: Check the shell scripts
         run: shellcheck scripts/*.sh
+
+      - name: Check the plugin's JavaScript syntax
+        run: node --check plugin/stash-automation/stash-automation.js
 
       - name: Rehearse check, apply, and rollback
         run: bash scripts/test-rollout.sh

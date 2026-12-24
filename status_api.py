@@ -1,0 +1,189 @@
+"""Optional read-only HTTP API for the Stash plugin.
+
+It runs beside the sidecar's own work. A problem here is logged and never stops that work.
+"""
+
+from contextlib import closing
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+from pathlib import Path
+import socket
+import sqlite3
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import healthcheck
+import subtitle_status
+
+
+API_VERSION = 1
+KEY_PATH = Path('/run/secrets/stash_api_key')
+MAX_JOBS = 100
+MAX_FILES = 20
+MAX_CONNECTIONS = 8
+REQUEST_SECONDS = 10
+log = logging.getLogger('stash-automation.api')
+
+
+class RequestError(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def read_only(db_path):
+    return closing(sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True, timeout=5))
+
+
+def whole_number(query, name, default, low, high):
+    text = query.get(name, [str(default)])[-1]
+    if not (text.isascii() and text.isdigit() and len(text) <= 10 and low <= int(text) <= high):
+        raise RequestError(400, 'bad_request')
+    return int(text)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            status, body = 200, self.answer()
+        except RequestError as error:
+            status, body = error.status, {'error': error.code}
+        except (OSError, sqlite3.Error):
+            log.exception('Could not answer an API request')
+            status, body = 503, {'error': 'unavailable'}
+        self.reply(status, body)
+
+    def answer(self):
+        self.authorize()
+        url = urlsplit(self.path)
+        route = {'/v1/status': self.get_status, '/v1/jobs': self.get_jobs, '/v1/files': self.get_files}.get(url.path)
+        if route is None:
+            raise RequestError(404, 'not_found')
+        with read_only(self.server.db_path) as db:
+            db.execute('BEGIN')  # Answer from one moment in the queue.
+            return dict(route(db, parse_qs(url.query)), enabled=self.server.info['subtitles_enabled'])
+
+    def refuse(self):
+        self.reply(405, {'error': 'method_not_allowed'})
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = refuse
+
+    def authorize(self):
+        try:
+            # Read it for every request, so that a changed key works without a restart.
+            key = self.server.key_path.read_text().strip()
+        except OSError:
+            key = ''
+        if not key:
+            raise RequestError(503, 'no_api_key')
+        if not hmac.compare_digest(self.headers.get('ApiKey', '').encode(), key.encode()):
+            raise RequestError(401, 'unauthorized')
+
+    def get_status(self, db, query):
+        info = self.server.info
+        return dict(api=API_VERSION, version=info['version'], mode=info['mode'], health=healthcheck.health_error(),
+                    subtitles=subtitle_status.overview(db, time.time()))
+
+    def get_jobs(self, db, query):
+        state = query.get('state', [''])[-1]
+        if state not in subtitle_status.STATES:
+            raise RequestError(400, 'bad_request')
+        return subtitle_status.jobs(db, state, limit=whole_number(query, 'limit', 50, 1, MAX_JOBS),
+                                    offset=whole_number(query, 'offset', 0, 0, 10**9))
+
+    def get_files(self, db, query):
+        file_ids = list(dict.fromkeys(query.get('id', [])))
+        if not 0 < len(file_ids) <= MAX_FILES or not all(value.isascii() and value.isdigit() for value in file_ids):
+            raise RequestError(400, 'bad_request')
+        return dict(files=subtitle_status.files(db, self.server.media, file_ids))
+
+    def reply(self, status, body):
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        """Keep routine requests out of the sidecar's log."""
+
+
+def hang_up(connection):
+    try:
+        connection.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # It is already closed.
+
+
+class Server(ThreadingHTTPServer):
+    """Limit connections and their time, so that a client cannot use up the sidecar's threads or files."""
+
+    daemon_threads = True
+
+    def __init__(self, *args):
+        self.places = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.places.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.places.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        deadline = threading.Timer(REQUEST_SECONDS, hang_up, (request,))
+        deadline.daemon = True
+        try:
+            deadline.start()
+            super().process_request_thread(request, client_address)
+        finally:
+            deadline.cancel()
+            self.places.release()
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exception(), ConnectionError):
+            return  # The client hung up.
+        log.warning('An API request failed', exc_info=True)
+
+
+def serve(host, port, db_path, media, info, *, key_path=KEY_PATH):
+    server = Server((host, port), Handler)
+    server.db_path, server.media, server.info, server.key_path = db_path, media, info, key_path
+    try:
+        threading.Thread(target=server.serve_forever, name='status-api', daemon=True).start()
+    except RuntimeError:
+        server.server_close()
+        raise
+    return server
+
+
+def start(port_text, db_path, media, info, *, key_path=KEY_PATH, host=''):
+    """Start the API if a port is set. Return None if it is off or cannot start."""
+    if not port_text:
+        return None
+    if not (port_text.isascii() and port_text.isdigit() and 0 < int(port_text) < 65536):
+        log.error('AUTOMATION_API_PORT must be a port number from 1 to 65535; the API is off')
+        return None
+    try:
+        server = serve(host, int(port_text), db_path, media, info, key_path=key_path)
+    except (OSError, RuntimeError):
+        log.exception('Could not start the API on port %s; other work can still proceed', port_text)
+        return None
+    log.info('API listening on port %s', port_text)
+    return server
+
+
+def stop(server):
+    if server is not None:
+        server.shutdown()
+        server.server_close()

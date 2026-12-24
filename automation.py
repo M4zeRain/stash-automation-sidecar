@@ -1,4 +1,4 @@
-"""Stash automation v4.7: watch, scan, pHash, Identify, and maintenance.
+"""Stash automation: watch, scan, pHash, Identify, and maintenance.
 
 Maintains the v3.2 SQLite schema and original baseline. Actual Stash writes
 require AUTOMATION_APPLY=1; cleaning needs a separate explicit opt-in.
@@ -22,11 +22,13 @@ from watchdog.observers import Observer
 import directory_cleanup
 import directory_reports
 import healthcheck
+import status_api
 import subtitle_queue
 import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
+VERSION = '4.8'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -715,8 +717,8 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     db = database()
-    log.info('Version 4.7 mode=%s library_cleanup=%s generated_cleanup=%s maintenance=%s',
-             'APPLY' if APPLY else 'DRY RUN', CLEAN_MODE, GENERATED_CLEAN_MODE,
+    log.info('Version %s mode=%s library_cleanup=%s generated_cleanup=%s maintenance=%s',
+             VERSION, 'APPLY' if APPLY else 'DRY RUN', CLEAN_MODE, GENERATED_CLEAN_MODE,
              'ON' if MAINTENANCE else 'OFF')
     if SUBTITLES_ENABLED:
         log.info('Subtitle discovery enabled (backfill=%s)', 'ON' if SUBTITLE_BACKFILL else 'OFF')
@@ -756,6 +758,10 @@ def main():
                                               'on_caption_removed': on_caption_removed, 'moves': moves},
                                       name='subtitle-worker', daemon=True)
             worker.start()
+    api = status_api.start(
+        os.getenv('AUTOMATION_API_PORT', ''), DB_PATH, subtitle_files.Media(ROOTS, MEDIA_SENTINEL),
+        dict(version=VERSION, mode='apply' if APPLY else 'dry-run', subtitles_enabled=SUBTITLES_ENABLED),
+    )
     last = 0
     try:
         if worker is not None or not (SUBTITLES_ENABLED and APPLY):
@@ -798,6 +804,7 @@ def main():
         heartbeat = None
         healthcheck.clear_heartbeat()
         stop.set()
+        status_api.stop(api)
         observer.stop()
         observer.join()
         if worker is not None:

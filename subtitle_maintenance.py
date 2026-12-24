@@ -11,36 +11,24 @@ import time
 
 import subtitle_queue
 import subtitle_requeue
+import subtitle_status
 
 
 def report(db, now):
     with db:
         db.execute('BEGIN')
-        row = db.execute("SELECT value FROM settings WHERE key='subtitle_pause'").fetchone()
-        scope = row[0] if row else 'none'
-        running, backfill = db.execute('''
-            SELECT count(*), coalesce(sum(backfill), 0) FROM subtitle_jobs
-            WHERE status='running' AND lease_until>?
-        ''', (now,)).fetchone()
-        staged, = db.execute('SELECT count(*) FROM subtitle_outputs WHERE published=0').fetchone()
-        hold = db.execute("SELECT value FROM settings WHERE key='subtitle_subgen_hold_until'").fetchone()
-    if scope == 'none':
-        state = 'running'
-    else:
-        state = 'draining' if (running if scope == 'all' else backfill) else 'paused'
-    print(f'pause={scope} state={state} active={running} active_backfill={backfill} staged={staged}')
-    if hold and float(hold[0]) > now:
-        until = datetime.fromtimestamp(float(hold[0]), timezone.utc)
+        summary = subtitle_status.summary(db, now)
+    print('pause={pause} state={state} active={active} active_backfill={active_backfill} staged={staged}'
+          .format_map(summary))
+    if summary['hold_until']:
+        until = datetime.fromtimestamp(summary['hold_until'], timezone.utc)
         print(f'Subgen inference held until {until.isoformat(timespec="seconds")}')
 
 
 def report_queue(db, *, timing=False):
     with db:
         db.execute('BEGIN')
-        initialized = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subtitle_jobs'"
-        ).fetchone()
-        if not initialized:
+        if not subtitle_status.initialized(db):
             print('Subtitle queue has not been initialized.')
             return
         setting = db.execute("SELECT value FROM settings WHERE key='subtitle_backfill'").fetchone()

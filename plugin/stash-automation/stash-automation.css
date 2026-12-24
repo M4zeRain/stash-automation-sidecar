@@ -1,0 +1,132 @@
+.stash-automation-button {
+  position: relative;
+}
+
+/* Stash moves its own buttons into the menu on phones. Keep this one in the bar, where its dot can be seen. */
+.top-nav .navbar-buttons .nav-utility.stash-automation-button {
+  display: flex;
+}
+
+.top-nav .navbar-collapse .stash-automation-button {
+  display: none;
+}
+
+.stash-automation-dot {
+  background: #ff7373;
+  border: 2px solid #202b33;
+  border-radius: 50%;
+  height: 0.75rem;
+  position: absolute;
+  right: 0.1rem;
+  top: 0.1rem;
+  width: 0.75rem;
+}
+
+.stash-automation-popover {
+  max-width: calc(100vw - 1rem);
+  width: 20rem;
+}
+
+.stash-automation-panel-title,
+.stash-automation-heading,
+.stash-automation-pages {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.stash-automation-panel-title {
+  justify-content: space-between;
+  margin-bottom: 0.75rem;
+}
+
+.stash-automation-heading h2 {
+  margin: 0;
+}
+
+.stash-automation-label {
+  border: 1px solid currentColor;
+  border-radius: 1rem;
+  font-size: 0.8rem;
+  padding: 0.1rem 0.6rem;
+}
+
+.stash-automation-running {
+  color: #3dcc91;
+}
+
+.stash-automation-paused {
+  color: #ffb366;
+}
+
+.stash-automation-problem,
+.stash-automation-label.stash-automation-problem {
+  color: #ff9d9d;
+}
+
+.stash-automation-facts {
+  margin: 0 0 0.75rem;
+}
+
+.stash-automation-facts > div {
+  display: flex;
+  gap: 0.75rem;
+}
+
+.stash-automation-facts dt {
+  flex: 0 0 5.5rem;
+  font-weight: normal;
+  opacity: 0.8;
+}
+
+.stash-automation-facts dd,
+.stash-automation-name,
+.stash-automation-result {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.stash-automation-page {
+  margin: 0 auto;
+  max-width: 60rem;
+  padding: 1rem;
+}
+
+.stash-automation-page h3 {
+  font-size: 1.25rem;
+  margin-top: 1.5rem;
+}
+
+.stash-automation-heading,
+.stash-automation-filters {
+  margin-bottom: 1rem;
+}
+
+.stash-automation-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.stash-automation-jobs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.stash-automation-jobs > li {
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 0.6rem 0;
+}
+
+.stash-automation-result {
+  font-size: 0.9rem;
+  opacity: 0.9;
+}
+
+.stash-automation-pages,
+.stash-automation-scene {
+  margin-top: 1rem;
+}

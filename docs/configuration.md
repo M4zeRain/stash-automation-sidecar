@@ -16,6 +16,13 @@ network.
 | `AUTOMATION_CLEAN_MODE` | `off` | Hold Stash Clean, request a Stash dry run, or apply cleanup using `off`, `dry-run`, or `apply`. |
 | `AUTOMATION_GENERATED_CLEAN_MODE` | `off` | Control scheduled Stash generated-content cleanup separately with `off`, `dry-run`, or `apply`. |
 
+## Status API
+
+Set `AUTOMATION_API_PORT`, for example to `9998`, to let the [Stash plugin](plugin.md)
+read the sidecar's status. It is off by default. The API is read-only and requires the
+Stash API key in the `ApiKey` header. Keep the port on the Docker network that
+the sidecar shares with Stash, and do not publish it on the host.
+
 ## Storage and credentials
 
 - Mount the API key at `/run/secrets/stash_api_key`. The example uses a
