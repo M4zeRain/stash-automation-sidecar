@@ -264,7 +264,9 @@ def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_direct
         with media.directory(video.parent) as fd:
             entries = os.listdir(fd)
             if caption.name not in entries:
-                remove_record = True
+                # Check twice because a rename event may still be on its way.
+                remove_record = missing_since is not None
+                missing_since = now
             elif video.name in entries:
                 missing_since = None
             elif missing_since is None:
@@ -294,7 +296,8 @@ def cleanup(db, media, output, missing_since, *, now, grace, remove_empty_direct
     except FileNotFoundError:
         if not media.available():
             raise MediaUnavailable('Media volume disappeared during subtitle cleanup')
-        remove_record = True
+        remove_record = remove_record or missing_since is not None
+        missing_since = now
 
     with db:
         if remove_record:

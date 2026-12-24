@@ -104,3 +104,16 @@ for five minutes. Use `srt-and-directory` to also remove each immediate
 directory if it is empty and below a watched root. When other entries remain,
 the worker keeps the directory and logs why. Cleanup requires a healthy media
 mount. Explicit values of `0` and `1` map to `off` and `srt-and-directory`.
+
+## Renamed and moved videos
+
+When a downloader renames or moves a video within a watched root, the worker
+keeps track of the SRT it generated. After the change has settled for two
+minutes, it follows an SRT that was renamed with the video. If the SRT was left
+behind, the worker renames it to match the video. It leaves edited captions,
+captions from other sources, and any caption already using the new name in
+place. It also leaves the SRT alone when another video has taken the old name.
+
+This relies on filesystem events, so it covers renames made while the sidecar
+is running. Moves between two watched roots are treated as a removal and a new
+file.

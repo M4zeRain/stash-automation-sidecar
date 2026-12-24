@@ -24,6 +24,7 @@ import directory_reports
 import healthcheck
 import subtitle_queue
 import subtitle_files
+import subtitle_moves
 import subtitle_worker
 
 MAINTENANCE_TARGETS = {
@@ -303,8 +304,9 @@ def note_directory(path, action):
 
 
 class Handler(FileSystemEventHandler):
-    def __init__(self, reports=None):
+    def __init__(self, reports=None, moves=None):
         self.reports = reports
+        self.moves = moves
 
     def report_parent(self, path, *, removed=False):
         if self.reports is not None and path:
@@ -336,6 +338,8 @@ class Handler(FileSystemEventHandler):
 
     def on_moved(self, event):
         src, dest = event.src_path, event.dest_path
+        if self.moves is not None and not event.is_synthetic:
+            self.moves.note(src, dest, directory=event.is_directory)
         self.report_parent(src, removed=not event.is_directory and not event.is_synthetic)
         self.report_parent(dest)
         if event.is_directory:
@@ -730,11 +734,12 @@ def main():
         reports = directory_reports.DirectoryReports(
             subtitle_files.Media(ROOTS, MEDIA_SENTINEL), EXTENSIONS, STABLE,
         )
+    moves = subtitle_moves.MoveLog(STABLE) if SUBTITLES_ENABLED and APPLY else None
     observer = Observer()
     for root in ROOTS:
         if not root.is_dir():
             raise RuntimeError(f'Missing watch directory: {root}')
-        observer.schedule(Handler(reports), str(root), recursive=True)
+        observer.schedule(Handler(reports, moves), str(root), recursive=True)
         log.info('Watching %s', root)
     observer.start()
     worker = None
@@ -748,7 +753,7 @@ def main():
             on_caption_removed = reports.note_owned_caption_removal if empty_directory_grace is not None else None
             worker = threading.Thread(target=subtitle_worker.run, args=(DB_PATH, media, config, stop),
                                       kwargs={'stable_seconds': STABLE, 'cleanup_grace': CLEAN_DELAY,
-                                              'on_caption_removed': on_caption_removed},
+                                              'on_caption_removed': on_caption_removed, 'moves': moves},
                                       name='subtitle-worker', daemon=True)
             worker.start()
     last = 0

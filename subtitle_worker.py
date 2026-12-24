@@ -15,6 +15,7 @@ import requests
 
 import subgen_client
 import subtitle_files
+import subtitle_moves
 import subtitle_queue
 from subtitle_tracks import CaptionPolicy, embedded_tracks, language_code, switch
 
@@ -84,7 +85,7 @@ class Deferred(RuntimeError):
 
 class Worker:
     def __init__(self, db, media, config, admission, subgen, stop, *, stable_seconds, cleanup_grace,
-                 owner=None, on_caption_removed=None):
+                 owner=None, on_caption_removed=None, moves=None):
         self.db = db
         self.media = media
         self.config = config
@@ -95,6 +96,7 @@ class Worker:
         self.cleanup_grace = cleanup_grace
         self.on_caption_removed = on_caption_removed
         self.owner = owner
+        self.moves = moves
 
     def run_once(self):
         if self.stop.is_set():
@@ -104,6 +106,7 @@ class Worker:
                 with self.db:
                     self.db.execute('UPDATE subtitle_outputs SET missing_since=NULL WHERE missing_since IS NOT NULL')
             return
+        self.follow_moves()
         self.maintain_outputs()
         if self.owner is not None:
             recovered = subtitle_queue.recover_abandoned(self.db, self.owner)
@@ -318,6 +321,10 @@ class Worker:
         if subtitle_files.signature(fd, video.name) != initial:
             raise Deferred('media changed during subtitle generation')
 
+    def follow_moves(self):
+        if self.moves is not None:
+            subtitle_moves.follow(self.db, self.media, self.moves, on_caption_removed=self.on_caption_removed)
+
     def maintain_outputs(self):
         rows = self.db.execute(f'''
             SELECT {subtitle_files.OUTPUT_FIELDS} FROM subtitle_outputs WHERE published=0 LIMIT 20
@@ -344,6 +351,8 @@ class Worker:
         ''', (now - RESOURCE_RECHECK_SECONDS,)).fetchall()
         for *fields, missing_since in rows:
             output = subtitle_files.Output(*fields)
+            if self.moves is not None and self.moves.affects(output.video_path):
+                continue
             try:
                 subtitle_files.cleanup(
                     self.db, self.media, output, missing_since, now=now, grace=self.cleanup_grace,
@@ -356,7 +365,7 @@ class Worker:
                 log.warning('Generated subtitle cleanup deferred: %s', exc)
 
 
-def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace, on_caption_removed=None):
+def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace, on_caption_removed=None, moves=None):
     with (subtitle_queue.worker_slot(db_path) as owner,
           closing(sqlite3.connect(db_path, timeout=30)) as db, requests.Session() as http):
         log.info('Generated subtitle cleanup mode=%s', config.cleanup_mode)
@@ -369,7 +378,7 @@ def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace, on_capti
         subgen = subgen_client.Subgen(http, config.url, config.asr_timeout)
         worker = Worker(db, media, config, admission, subgen, stop,
                         stable_seconds=stable_seconds, cleanup_grace=cleanup_grace, owner=owner,
-                        on_caption_removed=on_caption_removed)
+                        on_caption_removed=on_caption_removed, moves=moves)
         while not stop.wait(POLL_SECONDS):
             try:
                 worker.run_once()

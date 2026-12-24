@@ -9,6 +9,7 @@
 !subgen_client.py
 !subtitle_files.py
 !subtitle_maintenance.py
+!subtitle_moves.py
 !subtitle_queue.py
 !subtitle_requeue.py
 !subtitle_tracks.py
