@@ -4,6 +4,7 @@ Stash runs this script for each request, with JSON on standard input. The Stash 
 proves the request to the sidecar and never leaves this script.
 """
 
+from http.client import HTTPException
 import json
 import ssl
 import sys
@@ -71,7 +72,7 @@ def stash_settings(connection):
             configuration = json.load(response)['data']['configuration']
         key = configuration['general']['apiKey']
         settings = (configuration.get('plugins') or {}).get(PLUGIN_ID) or {}
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
         raise Problem('stash_error', type(error).__name__) from None
     if not key:
         raise Problem('no_api_key')
@@ -96,7 +97,7 @@ def ask_sidecar(address, path, key):
     opener = build_opener(ProxyHandler({}), NoRedirect())
     try:
         with opener.open(Request(address + path, headers={'ApiKey': key}), timeout=TIMEOUT) as response:
-            data = json.load(response)
+            answer = response.read()
     except HTTPError as error:
         code = error_code(error)
         if error.code == 401 or code == 'no_api_key':
@@ -104,8 +105,10 @@ def ask_sidecar(address, path, key):
         if error.code == 404:
             raise Problem('mismatch', 'The sidecar does not know this request') from None
         raise Problem('sidecar_error', f'HTTP {error.code} {code}'.strip()) from None
-    except OSError as error:
+    except (OSError, HTTPException, ValueError) as error:
         raise Problem('unreachable', f'{address}: {getattr(error, "reason", error)}') from None
+    try:
+        data = json.loads(answer)
     except ValueError:
         raise Problem('sidecar_error', 'The answer was not valid JSON') from None
     if not isinstance(data, dict):

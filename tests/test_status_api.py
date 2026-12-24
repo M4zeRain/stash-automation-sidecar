@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import socket
 import sqlite3
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -62,7 +63,7 @@ class StatusApiTests(unittest.TestCase):
         status, body = self.request('/v1/status')
         self.assertEqual((status, body['api'], body['version'], body['mode'], body['health']),
                          (200, 1, '4.8', 'apply', None))
-        self.assertTrue(body['subtitles']['enabled'])
+        self.assertTrue(body['enabled'])
         self.assertEqual(body['subtitles']['counts']['skipped'], 1)
         status, body = self.request('/v1/jobs?state=skipped')
         self.assertEqual((status, body['total'], body['jobs'][0]['file_id']), (200, 1, '7'))
@@ -91,6 +92,47 @@ class StatusApiTests(unittest.TestCase):
     def test_the_api_cannot_write(self):
         with status_api.read_only(self.db_path) as db, self.assertRaises(sqlite3.OperationalError):
             db.execute("INSERT INTO settings VALUES ('key', 'value')")
+
+    def test_slow_clients_are_limited_and_dropped(self):
+        self.enterContext(patch.object(status_api, 'MAX_CONNECTIONS', 2))
+        self.enterContext(patch.object(status_api, 'REQUEST_SECONDS', 0.6))
+        media = subtitle_files.Media((self.temp,), self.temp / '.ready')
+        self.server = status_api.serve('127.0.0.1', 0, self.db_path, media, INFO, key_path=self.key_path)
+        self.addCleanup(status_api.stop, self.server)
+        clients = [self.enterContext(closing(socket.create_connection(('127.0.0.1', self.server.server_port), 5)))
+                   for _ in range(2)]
+        for client in clients:
+            client.sendall(b'GET /v1/status HTTP/1.1\r\nX: ')
+        time.sleep(0.2)
+        with closing(socket.create_connection(('127.0.0.1', self.server.server_port), 5)) as extra:
+            extra.settimeout(0.3)
+            self.assertEqual(extra.recv(1), b'')  # Closed at once instead of waiting for a free place.
+        started = time.monotonic()
+        while time.monotonic() - started < 3:
+            try:
+                for client in clients:
+                    client.sendall(b'x')  # Steady progress must not extend the deadline.
+            except OSError:
+                break
+            time.sleep(0.05)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(self.request('/v1/status')[0], 200)
+
+    def test_a_thread_that_cannot_start_is_logged(self):
+        with (patch.object(status_api.threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")),
+              self.assertLogs('stash-automation.api', 'ERROR')):
+            with closing(socket.socket()) as probe:
+                probe.bind(('127.0.0.1', 0))
+                port = probe.getsockname()[1]
+            self.assertIsNone(status_api.start(str(port), self.db_path, None, INFO, host='127.0.0.1'))
+        with closing(socket.socket()) as probe:
+            probe.bind(('127.0.0.1', port))  # The port was released.
+
+    def test_every_answer_says_whether_subtitles_are_on(self):
+        self.assertTrue(self.request('/v1/jobs?state=skipped')[1]['enabled'])
+        self.server.info = dict(INFO, subtitles_enabled=False)
+        self.assertFalse(self.request('/v1/jobs?state=skipped')[1]['enabled'])
+        self.assertFalse(self.request('/v1/files?id=7')[1]['enabled'])
 
     def test_invalid_or_busy_port_is_logged(self):
         def start(port):

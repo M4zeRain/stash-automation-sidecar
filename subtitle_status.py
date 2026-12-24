@@ -11,8 +11,7 @@ STATES = ('pending', 'running', 'failed', 'skipped', 'finished', 'not_scheduled'
 STATE = '''CASE WHEN status='pending' AND backfill=1
     AND COALESCE((SELECT value FROM settings WHERE key='subtitle_backfill'), '0') != '1'
     THEN 'not_scheduled' ELSE status END'''
-JOB_FIELDS = f'''file_id, path, {STATE}, backfill, attempts, skip_reason, last_error, language, retry_at,
-    (SELECT max(CAST(mtime AS INTEGER)) FROM subtitle_outputs WHERE published=1 AND video_path=subtitle_jobs.path)'''
+JOB_FIELDS = f'file_id, path, {STATE}, backfill, attempts, skip_reason, last_error, language, retry_at'
 
 
 def timestamp(seconds):
@@ -25,6 +24,15 @@ def written_at(nanoseconds):
 
 def initialized(db):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='subtitle_jobs'").fetchone() is not None
+
+
+def current_schema(db):
+    """Subtitles may never have been enabled, or not since an older release created the tables."""
+    def columns(table):
+        return {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+
+    return ({'language', 'skip_reason'} <= columns('subtitle_jobs')
+            and 'caption_language' in columns('subtitle_outputs') and bool(columns('subtitle_saved')))
 
 
 def summary(db, now):
@@ -46,7 +54,7 @@ def summary(db, now):
 
 def overview(db, now):
     counts = dict.fromkeys(STATES, 0)
-    if not initialized(db):
+    if not current_schema(db):
         return dict(initialized=False, pause='none', state='running', active=0, active_backfill=0, staged=0,
                     hold_until=None, counts=counts, current=None)
     counts.update(db.execute(f'SELECT {STATE} AS state, count(*) FROM subtitle_jobs WHERE listed=1 GROUP BY state'))
@@ -57,23 +65,32 @@ def overview(db, now):
                 current=dict(file_id=current[0], path=current[1]) if current else None)
 
 
-def job_record(row):
-    file_id, path, state, backfill, attempts, skip_reason, last_error, language, retry_at, written = row
+def caption_dates(db, paths):
+    """Map each video path to the time its newest caption was written."""
+    return dict(db.execute(f'''
+        SELECT video_path, max(CAST(mtime AS INTEGER)) FROM subtitle_outputs
+        WHERE published=1 AND video_path IN ({', '.join('?' * len(paths))}) GROUP BY video_path
+    ''', paths))
+
+
+def job_record(row, dates):
+    file_id, path, state, backfill, attempts, skip_reason, last_error, language, retry_at = row
     return dict(file_id=file_id, path=path, state=state, origin='backfill' if backfill else 'new_imports',
                 attempts=attempts, skip_reason=skip_reason, last_error=last_error, language=language,
                 retry_at=timestamp(retry_at) if state == 'pending' and retry_at else None,
-                caption_written_at=written_at(written))
+                caption_written_at=written_at(dates.get(path)))
 
 
 def jobs(db, state, *, limit, offset):
-    if not initialized(db):
+    if not current_schema(db):
         return dict(total=0, jobs=[])
     total, = db.execute(f'SELECT count(*) FROM subtitle_jobs WHERE listed=1 AND {STATE}=?', (state,)).fetchone()
     rows = db.execute(f'''
         SELECT {JOB_FIELDS} FROM subtitle_jobs WHERE listed=1 AND {STATE}=?
         ORDER BY imported_at DESC, file_id LIMIT ? OFFSET ?
     ''', (state, limit, offset)).fetchall()
-    return dict(total=total, jobs=[job_record(row) for row in rows])
+    dates = caption_dates(db, [row[1] for row in rows])
+    return dict(total=total, jobs=[job_record(row, dates) for row in rows])
 
 
 def caption_state(media, video, output):
@@ -99,7 +116,7 @@ def captions(db, media, path):
 
 
 def files(db, media, file_ids):
-    ready = initialized(db)
+    ready = current_schema(db)
     records = []
     for file_id in file_ids:
         row = db.execute(f'SELECT {JOB_FIELDS} FROM subtitle_jobs WHERE listed=1 AND file_id=?',
@@ -108,5 +125,5 @@ def files(db, media, file_ids):
             records.append(dict(file_id=file_id, state='not_monitored'))
             continue
         saved = db.execute('SELECT 1 FROM subtitle_saved WHERE file_id=? LIMIT 1', (file_id,)).fetchone()
-        records.append(dict(job_record(row), captions=list(captions(db, media, row[1])), saved_copy=saved is not None))
+        records.append(dict(job_record(row, caption_dates(db, [row[1]])), captions=list(captions(db, media, row[1])), saved_copy=saved is not None))
     return records

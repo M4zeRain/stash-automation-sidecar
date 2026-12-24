@@ -92,10 +92,24 @@ class StashPluginTests(unittest.TestCase):
         with closing(socket.socket()) as probe:
             probe.bind(('127.0.0.1', 0))
             closed = probe.getsockname()[1]
-        for address in (f'http://127.0.0.1:{closed}', 'not an address', 'file:///etc/hostname', 'http://[bad'):
+        for address in (f'http://127.0.0.1:{closed}', 'not an address', 'file:///etc/hostname', 'http://[bad',
+                        'http://127.0.0.1:99x', 'http://127.0.0.1 x:80', 'http://a..b'):
             with self.subTest(address):
                 self.configure(address=address)
                 self.assertEqual(self.run_plugin(operation='status')['error'], 'unreachable')
+
+    def test_an_address_that_is_not_a_web_server(self):
+        listener = self.enterContext(closing(socket.create_server(('127.0.0.1', 0))))
+
+        def answer():
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(1024)
+                connection.sendall(b'something else\r\n')
+
+        threading.Thread(target=answer, daemon=True).start()
+        self.configure(address=f'http://127.0.0.1:{listener.getsockname()[1]}')
+        self.assertEqual(self.run_plugin(operation='status')['error'], 'unreachable')
 
     def test_a_missing_key_or_failing_stash(self):
         self.configure(key='')

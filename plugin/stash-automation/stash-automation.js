@@ -36,6 +36,10 @@
     caption_removed: "subtitle removed",
     existing_external_caption: "already has a subtitle file",
     existing_embedded_caption: "already has a built-in subtitle",
+    caption_already_exists: "a subtitle file appeared first",
+    ambiguous_embedded_caption: "unclear which built-in subtitle to use",
+    ambiguous_video_basename: "another video here has the same name",
+    preferred_language_unavailable: "preferred language not available",
   };
   const ERRORS = {
     unreachable: "Cannot reach Stash Automation. Check that it is running and that the address in the plugin settings is correct.",
@@ -164,10 +168,10 @@
   function summarize(result) {
     if (!result) return { tone: "unknown", label: "Checking", attention: false };
     if (!result.ok) return { tone: "problem", label: "Not connected", attention: true };
-    const { health, subtitles } = result.data;
-    const failed = subtitles.counts.failed > 0;
+    const { health, subtitles, enabled } = result.data;
+    const failed = enabled && subtitles.counts.failed > 0;
     if (health) return { tone: "problem", label: "Problem", attention: true };
-    if (subtitles.enabled && subtitles.pause !== "none") {
+    if (enabled && subtitles.pause !== "none") {
       return { tone: "paused", label: subtitles.pause === "all" ? "Paused" : "Backfill paused", attention: failed };
     }
     return { tone: "running", label: "Running", attention: failed };
@@ -175,7 +179,7 @@
 
   function subtitleActivity(data) {
     const { subtitles } = data;
-    if (!subtitles.enabled) return "Turned off";
+    if (!data.enabled) return "Turned off";
     if (data.mode !== "apply") return "Dry run, nothing is processed";
     if (subtitles.current) return `Working on ${fileName(subtitles.current.path)}`;
     if (subtitles.hold_until) return `Waiting for Subgen until ${time(subtitles.hold_until * 1000)}`;
@@ -207,8 +211,8 @@
       data.health && h("p", { className: "stash-automation-problem", role: "alert" }, data.health),
       h("dl", { className: "stash-automation-facts" },
         fact("Subtitles", subtitleActivity(data)),
-        fact("Waiting", counts.pending),
-        fact("Failed", counts.failed)));
+        data.enabled && fact("Waiting", counts.pending),
+        data.enabled && fact("Failed", counts.failed)));
   }
 
   // Top bar icon and panel
@@ -243,7 +247,7 @@
     const place = (event) => setPlacement(event.currentTarget.getBoundingClientRect().top > window.innerHeight / 2 ? "top" : "bottom");
     const id = React.useMemo(() => `stash-automation-panel-${Math.random().toString(36).slice(2)}`, []);
     const { label, attention } = summarize(result);
-    const failed = result?.ok ? result.data.subtitles.counts.failed : 0;
+    const failed = result?.ok && result.data.enabled ? result.data.subtitles.counts.failed : 0;
     const title = `Stash Automation: ${label}${failed ? `, ${failed} failed` : ""}`;
     const panel = h(Popover, { id, className: "stash-automation-popover" }, h(Popover.Content, null, h(PanelBody, { close })));
     return h(OverlayTrigger, { trigger: "click", placement, rootClose: true, show, onToggle: setShow, overlay: panel },
@@ -260,7 +264,7 @@
       h("div", { className: "stash-automation-result" },
         describeJob(job),
         job.caption_written_at && h("span", { className: "text-muted" }, ` · subtitle added ${day(job.caption_written_at)}`),
-        job.state !== "skipped" && job.last_error &&
+        job.last_error &&
           h("details", null, h("summary", null, "Details"), h("code", null, job.last_error))));
   }
 
@@ -310,7 +314,7 @@
     return h("div", { className: "stash-automation-page" },
       h("div", { className: "stash-automation-heading" }, h("h2", null, "Stash Automation"), h(StatusLabel, { result }),
         result?.ok && h("span", { className: "text-muted" }, `Version ${result.data.version}`)),
-      result && !result.ok ? h(Problem, { result }) : h(React.Fragment, null,
+      result && !result.ok ? h(Problem, { result }) : result && !result.data.enabled ? h(StatusFacts, { data: result.data }) : h(React.Fragment, null,
         result && h(StatusFacts, { data: result.data }),
         h("h3", null, "Subtitle queue"),
         h("div", { className: "stash-automation-filters", role: "group", "aria-label": "Show" }, FILTERS.map((name) =>
@@ -326,62 +330,62 @@
 
   // Scene section
 
-  function FileState({ file, record }) {
+  function FileState({ file, record, enabled }) {
     let lines;
-    if (!record || record.state === "not_monitored") lines = ["Not monitored by Stash Automation"];
-    else if (record.captions.length) lines = record.captions.map(describeCaption);
+    if (record?.captions?.length) lines = record.captions.map(describeCaption);
+    else if (!enabled) lines = ["Subtitles are turned off in Stash Automation"];
+    else if (!record || record.state === "not_monitored") lines = ["Not monitored by Stash Automation"];
     else if (record.state === "finished") lines = ["No subtitle from Stash Automation"];
     else lines = [describeJob(record)];
     return h("li", null,
       h("div", { className: "stash-automation-name", title: file.path }, fileName(file.path)),
       h("div", { className: "stash-automation-result" }, lines.map((line, index) => h("div", { key: index }, line)),
-        record?.state === "failed" && record.last_error &&
+        enabled && !record?.captions?.length && record?.last_error &&
           h("details", null, h("summary", null, "Details"), h("code", null, record.last_error))));
   }
 
   async function askFiles(ids) {
     const records = {};
+    let enabled = true;
     for (let start = 0; start < ids.length; start += FILES_PER_REQUEST) {
       const answer = await ask({ operation: "files", ids: ids.slice(start, start + FILES_PER_REQUEST) });
       if (!answer.ok) return answer;
+      enabled = answer.data.enabled;
       answer.data.files.forEach((record) => {
         records[record.file_id] = record;
       });
     }
-    return { ok: true, data: records };
+    return { ok: true, data: records, enabled };
   }
 
   function SceneSubtitles({ files }) {
     const section = React.useRef(null);
-    const [visible, setVisible] = React.useState(false);
+    const [open, setOpen] = React.useState(false);
     const [answer, setAnswer] = React.useState(null);
 
     // Stash builds this tab with the page and hides it. It gets a size when it is opened.
     React.useEffect(() => {
       const observer = new ResizeObserver((entries) => {
-        if (entries.some((entry) => entry.contentRect.width > 0)) {
-          setVisible(true);
-          observer.disconnect();
-        }
+        setOpen(entries[entries.length - 1].contentRect.width > 0);
       });
       observer.observe(section.current);
       return () => observer.disconnect();
     }, []);
 
     React.useEffect(() => {
-      if (!visible) return;
+      if (!open) return;
       let current = true;
       askFiles(files.map((file) => file.id)).then((result) => current && setAnswer(result));
       return () => {
         current = false;
       };
-    }, [visible]);
+    }, [open]);
 
     return h("section", { ref: section, className: "stash-automation-scene" },
       h("h5", null, "Subtitles"),
       !answer ? h(Loading) : !answer.ok ? h(Problem, { result: answer })
         : h("ul", { className: "stash-automation-jobs" }, files.map((file) =>
-          h(FileState, { key: file.id, file, record: answer.data[file.id] }))));
+          h(FileState, { key: file.id, file, record: answer.data[file.id], enabled: answer.enabled }))));
   }
 
   // Register each part on its own, so that a change in Stash can only break that part.

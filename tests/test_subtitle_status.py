@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+import time
 import unittest
 
 import subtitle_files
@@ -124,6 +125,35 @@ class SubtitleStatusTests(unittest.TestCase):
         self.assertEqual(overview['current'], {'file_id': '1', 'path': str(video)})
         self.assertEqual((overview['pause'], overview['state'], overview['active']), ('all', 'draining', 1))
         self.assertIsNone(overview['hold_until'])
+
+    def test_a_long_history_is_listed_quickly(self):
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO subtitle_jobs(file_id, path, imported_at, modified_at, size, backfill, status)
+                VALUES (?, ?, ?, 'fixture', 16, 0, 'finished')
+            """, ((str(number), f'/media/{number}.mkv', number) for number in range(5000)))
+            self.db.executemany("""
+                INSERT INTO subtitle_outputs(caption_path, video_path, signature, staging_name, device, inode, mtime,
+                                             digest, published)
+                VALUES (?, ?, '', '', '', '', '1000000000', '', 1)
+            """, ((f'/media/{number}.en.srt', f'/media/{number}.mkv') for number in range(5000)))
+        started = time.perf_counter()
+        page = subtitle_status.jobs(self.db, 'finished', limit=50, offset=0)
+        self.assertLess(time.perf_counter() - started, 0.5)
+        self.assertEqual((page['total'], page['jobs'][0]['file_id']), (5000, '4999'))
+        self.assertEqual({job['caption_written_at'] for job in page['jobs']}, {'1970-01-01T00:00:01+00:00'})
+
+    def test_tables_from_an_older_release_count_as_missing(self):
+        self.add('1')
+        for change in ('DROP TABLE subtitle_saved', 'ALTER TABLE subtitle_outputs DROP COLUMN caption_language'):
+            with self.subTest(change):
+                self.db.execute(change)
+                self.assertFalse(subtitle_status.overview(self.db, NOW)['initialized'])
+                self.assertEqual(subtitle_status.files(self.db, self.media, ['1']),
+                                 [{'file_id': '1', 'state': 'not_monitored'}])
+                self.assertEqual(subtitle_status.jobs(self.db, 'finished', limit=1, offset=0)['total'], 0)
+                self.assertTrue(subtitle_status.initialized(self.db))  # The command line still reports the queue.
+                self.db.execute('CREATE TABLE IF NOT EXISTS subtitle_saved (file_id TEXT)')
 
     def test_unknown_files_and_missing_tables(self):
         self.add('1', listed=0)

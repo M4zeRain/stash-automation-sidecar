@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 from pathlib import Path
+import socket
 import sqlite3
 import threading
 import time
@@ -22,6 +23,8 @@ API_VERSION = 1
 KEY_PATH = Path('/run/secrets/stash_api_key')
 MAX_JOBS = 100
 MAX_FILES = 20
+MAX_CONNECTIONS = 8
+REQUEST_SECONDS = 10
 log = logging.getLogger('stash-automation.api')
 
 
@@ -44,8 +47,6 @@ def whole_number(query, name, default, low, high):
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 10  # Drop connections that stall.
-
     def do_GET(self):
         try:
             self.authorize()
@@ -54,7 +55,8 @@ class Handler(BaseHTTPRequestHandler):
             if route is None:
                 raise RequestError(404, 'not_found')
             with read_only(self.server.db_path) as db:
-                self.reply(200, route(db, parse_qs(url.query)))
+                db.execute('BEGIN')  # Answer from one moment in the queue.
+                self.reply(200, dict(route(db, parse_qs(url.query)), enabled=self.server.info['subtitles_enabled']))
         except RequestError as error:
             self.reply(error.status, {'error': error.code})
         except (OSError, sqlite3.Error):
@@ -80,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
     def get_status(self, db, query):
         info = self.server.info
         return dict(api=API_VERSION, version=info['version'], mode=info['mode'], health=healthcheck.health_error(),
-                    subtitles=dict(subtitle_status.overview(db, time.time()), enabled=info['subtitles_enabled']))
+                    subtitles=subtitle_status.overview(db, time.time()))
 
     def get_jobs(self, db, query):
         state = query.get('state', [''])[-1]
@@ -107,8 +109,41 @@ class Handler(BaseHTTPRequestHandler):
         """Keep routine requests out of the sidecar's log."""
 
 
+def hang_up(connection):
+    try:
+        connection.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # It is already closed.
+
+
 class Server(ThreadingHTTPServer):
+    """Limit connections and their time, so that a client cannot use up the sidecar's threads or files."""
+
     daemon_threads = True
+
+    def __init__(self, *args):
+        self.places = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        if not self.places.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.places.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        deadline = threading.Timer(REQUEST_SECONDS, hang_up, (request,))
+        deadline.daemon = True
+        try:
+            deadline.start()
+            super().process_request_thread(request, client_address)
+        finally:
+            deadline.cancel()
+            self.places.release()
 
     def handle_error(self, request, client_address):
         log.warning('An API request failed', exc_info=True)
@@ -117,7 +152,11 @@ class Server(ThreadingHTTPServer):
 def serve(host, port, db_path, media, info, *, key_path=KEY_PATH):
     server = Server((host, port), Handler)
     server.db_path, server.media, server.info, server.key_path = db_path, media, info, key_path
-    threading.Thread(target=server.serve_forever, name='status-api', daemon=True).start()
+    try:
+        threading.Thread(target=server.serve_forever, name='status-api', daemon=True).start()
+    except RuntimeError:
+        server.server_close()
+        raise
     return server
 
 
@@ -130,7 +169,7 @@ def start(port_text, db_path, media, info, *, key_path=KEY_PATH, host=''):
         return None
     try:
         server = serve(host, int(port_text), db_path, media, info, key_path=key_path)
-    except OSError:
+    except (OSError, RuntimeError):
         log.exception('Could not start the API on port %s; other work can still proceed', port_text)
         return None
     log.info('API listening on port %s', port_text)

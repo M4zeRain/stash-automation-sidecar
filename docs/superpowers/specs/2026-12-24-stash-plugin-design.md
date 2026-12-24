@@ -80,9 +80,11 @@ plugins already use this route.
 - An invalid port, a port in use, or a crash in this thread is logged and must
   not stop scans, subtitle work, or the Docker health check.
 - Only `GET`. Each request opens its own read-only database connection, and
-  responses are JSON. Stalled or oversized requests are dropped.
-- Subtitles can be disabled, and the subtitle tables may not exist yet. Both
-  cases return a normal response that says so.
+  responses are JSON. At most 8 connections are served at once, and each is closed
+  after 10 seconds, so a client cannot use up the sidecar's threads or files.
+- Subtitles can be disabled, and the subtitle tables may not exist yet or may come
+  from an older release. These cases return a normal response, and every response
+  says whether subtitles are enabled.
 
 | Path | Returns |
 | --- | --- |
