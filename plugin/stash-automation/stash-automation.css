@@ -171,6 +171,10 @@
   margin: 0;
 }
 
+.stash-automation-outcome:not(:empty) {
+  margin-bottom: 0.75rem;
+}
+
 .stash-automation-outcome + .stash-automation-actions {
   margin-bottom: 1rem;
 }
