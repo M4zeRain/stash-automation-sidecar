@@ -81,7 +81,7 @@ class SubtitleStatusTests(unittest.TestCase):
         self.assertEqual(subtitle_status.jobs(self.db, 'pending', limit=1, offset=0)['jobs'], [{
             'file_id': '1', 'path': str(self.root / 'a <b>"ž".mkv'), 'state': 'pending', 'origin': 'backfill',
             'attempts': 2, 'skip_reason': None, 'last_error': 'busy', 'language': 'es',
-            'retry_at': '1970-01-12T13:46:40+00:00', 'caption_written_at': None,
+            'retry_at': '1970-01-12T13:46:40+00:00', 'caption_written_at': None, 'retry': False,
         }])
 
     def test_caption_date_comes_from_the_written_file(self):
@@ -165,7 +165,7 @@ class SubtitleStatusTests(unittest.TestCase):
             self.assertFalse(overview['initialized'])
             self.assertEqual(set(overview['counts'].values()), {0})
             self.assertEqual(set(overview['counts']), set(subtitle_status.STATES))
-            self.assertEqual(subtitle_status.jobs(empty, 'finished', limit=1, offset=0), {'total': 0, 'jobs': []})
+            self.assertEqual(subtitle_status.jobs(empty, 'finished', limit=1, offset=0), {'total': 0, 'retryable': 0, 'jobs': []})
             self.assertEqual(subtitle_status.files(empty, self.media, ['1', '2']), unknown)
 
 

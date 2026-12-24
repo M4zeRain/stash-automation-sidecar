@@ -1,6 +1,7 @@
 """Optional HTTP API for the Stash plugin.
 
-It reports the queue and stores requests, which the subtitle worker carries out. It runs beside the sidecar's own work. A problem here is logged and never stops that work.
+It reports the queue, pauses it, and retries videos. Requests that change a caption are stored for the subtitle worker.
+It runs beside the sidecar's own work. A problem here is logged and never stops that work.
 """
 
 from contextlib import closing
@@ -17,7 +18,9 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import healthcheck
+import subtitle_queue
 import subtitle_requests
+import subtitle_retry
 import subtitle_status
 
 
@@ -58,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(self.answer)
 
     def do_POST(self):
-        self.respond(self.store_request)
+        self.respond(self.change)
 
     def respond(self, action):
         try:
@@ -74,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
         self.authorize()
         url = urlsplit(self.path)
         route = {'/v1/status': self.get_status, '/v1/jobs': self.get_jobs, '/v1/files': self.get_files}.get(url.path)
-        if url.path == '/v1/requests':
+        if url.path in ('/v1/requests', '/v1/pause', '/v1/retry'):
             raise RequestError(405, 'method_not_allowed')
         if route is None:
             raise RequestError(404, 'not_found')
@@ -89,28 +92,61 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(min(int(length), MAX_BODY))
         return body if int(length) <= MAX_BODY else None
 
-    def store_request(self):
+    def change(self):
         # Read the body first. Closing the connection before that could lose the answer.
         body = self.read_body()
         self.authorize()
-        if self.path != '/v1/requests':
+        route = {'/v1/requests': self.store_request, '/v1/pause': self.set_pause, '/v1/retry': self.retry}.get(self.path)
+        if route is None:
             raise RequestError(405, 'method_not_allowed')
         try:
             request = json.loads(body or b'')
-            file_id, action = request['file_id'], request['action']
-        except (ValueError, TypeError, KeyError):
+        except ValueError:
             raise RequestError(400, 'bad_request') from None
+        if not isinstance(request, dict):
+            raise RequestError(400, 'bad_request')
+        return dict(route(request), enabled=self.server.info['subtitles_enabled'])
+
+    def writable(self):
+        if not self.server.info['manage']:
+            raise RequestError(409, 'changes_off')
+        return closing(sqlite3.connect(self.server.db_path, timeout=5))
+
+    def store_request(self, request):
+        file_id, action = request.get('file_id'), request.get('action')
         if not valid_id(file_id) or action not in (*subtitle_requests.ACTIONS, 'cancel'):
             raise RequestError(400, 'bad_request')
-        info = self.server.info
-        if not info['manage']:
-            raise RequestError(409, 'changes_off')
-        with closing(sqlite3.connect(self.server.db_path, timeout=5)) as db:
-            problem = subtitle_requests.add(db, self.server.media, info['caption_policy'], file_id, action,
+        with self.writable() as db:
+            problem = subtitle_requests.add(db, self.server.media, self.server.info['caption_policy'], file_id, action,
                                             now=time.time())
             if problem:
                 raise RequestError(409, problem)
-            return dict(self.describe_files(db, [file_id]), enabled=info['subtitles_enabled'])
+            return self.describe_files(db, [file_id])
+
+    def set_pause(self, request):
+        paused = request.get('paused')
+        if not isinstance(paused, bool):
+            raise RequestError(400, 'bad_request')
+        with self.writable() as db:
+            subtitle_queue.set_pause(db, 'all' if paused else 'none')
+            log.info('Subtitle work %s from Stash', 'paused' if paused else 'resumed')
+            return self.get_status(db, {})
+
+    def retry(self, request):
+        """Retry one video, or every failed one."""
+        file_id, all_failed = request.get('file_id'), request.get('all_failed') is True
+        if all_failed == ('file_id' in request) or not (all_failed or valid_id(file_id)):
+            raise RequestError(400, 'bad_request')
+        with self.writable() as db:
+            if all_failed:
+                retried = subtitle_retry.retry_failed(db)
+            else:
+                problem = subtitle_retry.retry(db, file_id)
+                if problem:
+                    raise RequestError(409, problem)
+                retried = 1
+            log.info('Videos put back in the subtitle queue from Stash: %d', retried)
+            return dict(retried=retried)
 
     def refuse(self):
         self.reply(405, {'error': 'method_not_allowed'})
@@ -131,14 +167,15 @@ class Handler(BaseHTTPRequestHandler):
     def get_status(self, db, query):
         info = self.server.info
         return dict(api=API_VERSION, version=info['version'], mode=info['mode'], health=healthcheck.health_error(),
-                    subtitles=subtitle_status.overview(db, time.time()))
+                    manage=info['manage'], subtitles=subtitle_status.overview(db, time.time()))
 
     def get_jobs(self, db, query):
         state = query.get('state', [''])[-1]
         if state not in subtitle_status.STATES:
             raise RequestError(400, 'bad_request')
         return subtitle_status.jobs(db, state, limit=whole_number(query, 'limit', 50, 1, MAX_JOBS),
-                                    offset=whole_number(query, 'offset', 0, 0, 10**9))
+                                    offset=whole_number(query, 'offset', 0, 0, 10**9),
+                                    manage=self.server.info['manage'])
 
     def get_files(self, db, query):
         file_ids = list(dict.fromkeys(query.get('id', [])))

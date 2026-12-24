@@ -1,12 +1,13 @@
 # Stash plugin
 
-The optional plugin shows the sidecar's status inside Stash and manages
-generated subtitles. The sidecar works the same without it.
+The optional plugin shows the sidecar's status inside Stash and manages the
+subtitle queue and generated subtitles. The sidecar works the same without it.
 
 - **Top bar icon:** opens a panel with the current state. A dot means that the
   sidecar cannot be reached, reports a problem, or has failed subtitle jobs.
 - **Queue page:** lists waiting, failed, skipped, finished, and unscheduled
-  videos, with links to their scenes.
+  videos, with links to their scenes. Buttons pause and resume subtitle work and
+  retry videos.
 - **Scenes:** the **File Info** tab shows the subtitles the sidecar added to each
   file, or why it added none. Buttons remove, restore, or regenerate them.
 
@@ -30,6 +31,30 @@ You need Stash's official Docker image, or another setup where Stash can run
 
 If the sidecar is not reachable as `stash-automation`, or uses another port, set
 **Sidecar address** in the plugin's settings.
+
+## Manage the queue
+
+Select the top bar icon, then **Open queue**. Changes to the queue take effect at
+once.
+
+| Button | What it does |
+| --- | --- |
+| **Pause** | Starts no new videos. A video that is being transcribed is finished first. |
+| **Resume** | Ends any pause, including one set with the [maintenance command](operations.md). |
+| **Retry** | Puts a failed or skipped video back in the queue with a fresh set of attempts. |
+| **Retry all** | Does the same for every failed video, not only those on the page. |
+
+A pause lasts until you resume, also after a restart. Stash scans, cleanup, and the
+**Remove** and **Restore** buttons keep working. Resume before you
+[roll out a new revision](operations.md), because the rollout refuses to start
+during a pause.
+
+A retried video returns to its place in the queue, newest import first, and waits
+there while work is paused. A skipped video can be retried if the reason was an
+existing subtitle, an unclear built-in subtitle, another video with the same name,
+or a missing language. With too little speech, no audio, or no usable text the result
+would be the same. If you removed the subtitle, **Restore** on the scene page brings
+it back.
 
 ## Manage a scene's subtitles
 
@@ -57,7 +82,7 @@ back in both cases.
 
 Stash updates its player after it scans the folder, so reload the page a minute or
 two later. The buttons never touch a subtitle that you edited or added yourself.
-They do not appear while the sidecar is in dry-run mode. A click saves the old
+No buttons appear while the sidecar is in dry-run mode. A click saves the old
 subtitle but, unlike the [maintenance commands](operations.md), does not back up
 the whole database.
 
@@ -85,7 +110,7 @@ network unencrypted, as it does when the sidecar contacts Stash.
 | State | Meaning |
 | --- | --- |
 | Waiting | In the queue. Subtitle work may be paused, or waiting for free memory. |
-| Failed | All attempts failed. Open **Details** for the error. |
+| Failed | All attempts failed. Open **Details** for the error, or select **Retry**. |
 | Skipped | No subtitle was needed or possible. The reason is shown. |
 | Finished | The sidecar is done with the video. |
 | Not scheduled | An older video that is only processed when [backfill](subtitles.md) is on. |
