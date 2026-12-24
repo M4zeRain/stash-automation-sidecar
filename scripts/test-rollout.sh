@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Rehearse check, apply, and rollback against a disposable sidecar and a stub Stash server.
+set -euo pipefail
+
+repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+work=$(mktemp -d)
+project=stash-automation-rehearsal
+export XDG_CONFIG_HOME=$work/config ROLLOUT_CONTAINER=$project ROLLOUT_LOG_DIR=$work/logs
+ROLLOUT_LOG_GROUP=$(id -gn)
+export ROLLOUT_LOG_GROUP
+trap 'docker compose --project-name "$project" down --volumes --timeout 2 >/dev/null 2>&1 || true; rm -rf -- "$work"' EXIT
+
+expect() {
+  local actual
+  actual=$(docker container inspect --format \
+    '{{index .Config.Labels "org.opencontainers.image.revision"}} {{.State.Health.Status}}' "$project")
+  if [[ "$actual" != "$1 healthy" ]]; then
+    printf 'Expected %s healthy, found %s\n' "$1" "$actual" >&2
+    exit 1
+  fi
+  [[ "$(docker exec "$project" python -m subtitle_maintenance status)" == pause=none\ * ]]
+}
+
+rollout() { bash "$work/new/rollout.sh" "$@"; }
+
+refused() {
+  if rollout "$@"; then
+    printf 'rollout.sh %s should have failed.\n' "$*" >&2
+    exit 1
+  fi
+}
+
+git clone -q --no-local "$repo" "$work/repo"
+git -C "$work/repo" -c user.name=rehearsal -c user.email=rehearsal@example.invalid commit -q --allow-empty -m 'Rehearsal'
+bash "$work/repo/scripts/package-release-source.sh" HEAD^ "$work/old"
+bash "$work/repo/scripts/package-release-source.sh" HEAD "$work/new"
+old=$(<"$work/old/REVISION")
+new=$(<"$work/new/REVISION")
+bash "$work/old/build-image.sh"
+
+mkdir -p "$work/stack/media"
+touch "$work/stack/media/.stash-automation-volume-ok"
+printf 'rehearsal' > "$work/stack/api-key"
+cat > "$work/stack/stash.py" <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+
+
+class Stash(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers['Content-Length']))
+        busy = Path('/media/library/busy').exists()
+        body = json.dumps({'data': {
+            'findScenes': {'count': 0, 'scenes': []}, 'jobQueue': [], 'metadataScan': '1',
+            'configuration': {'defaults': {'scan': {}}},
+            'findJob': {'status': 'RUNNING' if busy else 'FINISHED', 'error': None},
+        }}).encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+HTTPServer(('', 9999), Stash).serve_forever()
+PY
+cat > "$work/stack/base.yml" <<YAML
+services:
+  stash:
+    image: stash-automation-sidecar:git-${old:0:7}
+    command: ["python", "/stash.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 9999))"]
+      interval: 1s
+    volumes: ["./stash.py:/stash.py:ro", "./media:/media/library"]
+  sidecar:
+    container_name: $project
+    init: true
+    depends_on: {stash: {condition: service_healthy}}
+    environment: {AUTOMATION_APPLY: "1"}
+    healthcheck:
+      test: ["CMD", "python", "/app/healthcheck.py"]
+      interval: 2s
+      start_period: 60s
+    secrets: [stash_api_key]
+    volumes: ["state:/config", "./media:/media/library"]
+volumes:
+  state: {}
+secrets:
+  stash_api_key: {file: ./api-key}
+YAML
+cat > "$work/stack/override.yml" <<YAML
+services:
+  sidecar:
+    image: stash-automation-sidecar:git-${old:0:7}
+    environment: {AUTOMATION_SUBTITLES: "1"}
+YAML
+docker compose --project-name "$project" --project-directory "$work/stack" \
+  -f "$work/stack/base.yml" -f "$work/stack/override.yml" up -d --wait
+expect "$old"
+
+echo '== check changes nothing'
+rollout check
+expect "$old"
+
+echo '== apply gives up while a Stash task is running'
+touch "$work/stack/media/busy"
+docker exec "$project" python -c '
+import sqlite3
+with sqlite3.connect("/config/state.db", timeout=30) as db:
+    db.execute("DELETE FROM tasks")
+    db.execute("INSERT INTO tasks(kind,target,job_id,status,updated_at) VALUES(?,?,?,?,0)",
+               ("scan", "/media/library", "1", "running"))
+'
+ROLLOUT_WAIT_SECONDS=5 refused apply
+expect "$old"
+docker exec "$project" python -c '
+import sqlite3
+with sqlite3.connect("/config/state.db", timeout=30) as db:
+    db.execute("DELETE FROM tasks")
+'
+rm "$work/stack/media/busy"
+
+echo '== apply, then refuse to apply twice'
+rollout apply
+expect "$new"
+refused apply
+
+echo '== rollback'
+rollout rollback
+expect "$old"
+
+echo '== rollback after the new container stops'
+rollout apply
+docker stop --timeout 2 "$project" >/dev/null
+rollout rollback
+expect "$old"
+rollout status
+
+echo '== logs are complete and group readable'
+[[ "$(stat -c %a "$work/logs")" == 750 ]]
+for log in "$work"/logs/*.log; do
+  [[ "$(stat -c %a "$log")" == 640 ]]
+  tail -n 1 "$log" | grep -Eq '^action=[a-z]+ exit=[01]$'
+done
+echo 'Rollout rehearsal passed.'
