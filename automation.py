@@ -31,7 +31,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.13'
+VERSION = '4.14'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -91,6 +91,7 @@ WEEKLY_GENERATE = os.getenv('AUTOMATION_WEEKLY_GENERATE', '0') == '1'
 EMPTY_DIRECTORY_CLEANUP = os.getenv('AUTOMATION_EMPTY_DIRECTORY_CLEANUP', '0') == '1'
 DIRECTORY_REPORTS_ENABLED = os.getenv('AUTOMATION_DIRECTORY_REPORTS', '0') == '1'
 LEFTOVER_DELETE_ROOTS = os.getenv('AUTOMATION_LEFTOVER_DELETE_ROOTS', '')
+LEFTOVER_DELETE_WAIT = os.getenv('AUTOMATION_LEFTOVER_DELETE_WAIT_SECONDS', '')
 SUBTITLES_ENABLED = os.getenv('AUTOMATION_SUBTITLES', '0') == '1'
 SUBTITLE_BACKFILL = os.getenv('AUTOMATION_SUBTITLE_BACKFILL', '0') == '1'
 SUBTITLE_EXTRACTION = os.getenv('AUTOMATION_SUBTITLE_EXTRACT_EMBEDDED', '0').strip().lower() in ('1', 'true')
@@ -878,6 +879,7 @@ def main():
         reports.recheck_leftovers(db)
         folders = folder_review.FolderReview(
             reports, folder_review.delete_roots(LEFTOVER_DELETE_ROOTS, ROOTS), manage=APPLY,
+            wait=folder_review.delete_wait(LEFTOVER_DELETE_WAIT),
         )
     moves = subtitle_moves.MoveLog(STABLE) if SUBTITLES_ENABLED and APPLY else None
     observer = Observer()

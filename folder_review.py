@@ -22,7 +22,7 @@ from subtitle_files import MediaUnavailable
 log = logging.getLogger('stash-automation.folders')
 ACTIONS = ('keep', 'show', 'delete')
 VIEWS = ('review', 'kept')
-QUIET_SECONDS = 3600
+DEFAULT_WAIT = 3600
 MAX_FILES = 50
 HISTORY_LIMIT = 500
 
@@ -74,6 +74,18 @@ def delete_roots(text, roots):
     return tuple(allowed)
 
 
+def delete_wait(text):
+    """Return how many seconds a folder must be unchanged before its files can be deleted."""
+    try:
+        wait = float(text or DEFAULT_WAIT)
+        if 0 <= wait < math.inf:
+            return wait
+    except ValueError:
+        pass
+    log.error('AUTOMATION_LEFTOVER_DELETE_WAIT_SECONDS must be 0 or more seconds, not %r; using %d', text, DEFAULT_WAIT)
+    return DEFAULT_WAIT
+
+
 def describe(name, info):
     return File(name, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
 
@@ -117,11 +129,12 @@ def history(db):
 
 
 class FolderReview:
-    def __init__(self, reports, allowed, *, manage):
+    def __init__(self, reports, allowed, *, manage, wait=DEFAULT_WAIT):
         self.reports = reports
         self.media = reports.media
         self.allowed = allowed
         self.manage = manage
+        self.wait = wait
         self.lock = threading.Lock()
 
     def counts(self, db):
@@ -160,7 +173,7 @@ class FolderReview:
                     file_count=len(folder.files), size=sum(file.size for file in folder.files),
                     changed_at=folder.changed_at, fingerprint=folder.fingerprint,
                     delete=view == 'review' and reason is None, reason=reason,
-                    delete_after=folder.changed_at + QUIET_SECONDS if reason == 'changed_recently' else None)
+                    delete_after=folder.changed_at + self.wait if reason == 'changed_recently' else None)
 
     def refusal(self, path, folder, now):
         """Say why the files of a folder cannot be deleted now."""
@@ -174,11 +187,11 @@ class FolderReview:
             return 'location_not_allowed'
         if len(folder.files) > MAX_FILES:
             return 'too_many_files'
-        if folder.changed_at > now - QUIET_SECONDS:
+        if self.wait and folder.changed_at > now - self.wait:
             return 'changed_recently'
         return None
 
-    def act(self, db, path, fingerprint, action, *, now):
+    def act(self, db, path, fingerprint, action, *, now, skip_wait=False):
         """Carry out a choice made on the plugin page or the command line."""
         if not self.manage:
             raise Refused('changes_off')
@@ -206,7 +219,8 @@ class FolderReview:
                                        (path, fingerprint))
                         return {}
                     reason = self.refusal(Path(path), folder, now)
-                    if reason:
+                    # The wait is checked last, so skipping it leaves the other limits in place.
+                    if reason and not (skip_wait and reason == 'changed_recently'):
                         raise Refused(reason)
                     return self.delete(db, Path(path), fd, folder.files, now)
             except (FileNotFoundError, NotADirectoryError, FolderChanged, MediaUnavailable) as error:

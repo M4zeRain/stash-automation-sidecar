@@ -163,11 +163,12 @@ class Handler(BaseHTTPRequestHandler):
     def change_folder(self, request):
         path, fingerprint, action = (request.get(name) for name in ('path', 'fingerprint', 'action'))
         if (not isinstance(path, str) or not valid_text(path) or not isinstance(fingerprint, str)
-                or action not in folder_review.ACTIONS):
+                or action not in folder_review.ACTIONS or not isinstance(request.get('skip_wait', False), bool)):
             raise RequestError(400, 'bad_request')
         folders = self.folders()
         with closing(sqlite3.connect(self.server.db_path, timeout=5)) as db:
-            result = folders.act(db, path, fingerprint, action, now=time.time())
+            result = folders.act(db, path, fingerprint, action, now=time.time(),
+                                 skip_wait=request.get('skip_wait', False))
             return dict(result, counts=folders.counts(db))
 
     def refuse(self):

@@ -28,7 +28,8 @@ shares with Stash, and do not publish it on the host.
 `AUTOMATION_LEFTOVER_DELETE_ROOTS` lists the watched directories, separated by colons,
 where you may delete leftover files with the [plugin](plugin.md) or a
 [command](operations.md#review-folders-with-leftover-files). It is empty by default, so
-nothing can be deleted.
+nothing can be deleted. `AUTOMATION_LEFTOVER_DELETE_WAIT_SECONDS` sets how long a folder
+must be unchanged first. The default is `3600`, and `0` means no wait.
 
 ## Storage and credentials
 

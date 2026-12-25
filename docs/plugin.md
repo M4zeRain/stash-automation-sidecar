@@ -82,8 +82,9 @@ on.
 | **Keep** | Hides the folder. It returns to the list if its files change. |
 | **Show again** | Puts a folder from the **Kept** list back. |
 | **Delete** | Asks first, then permanently deletes the files shown, and the folder if it is empty then. |
+| **Delete now** | Does the same without waiting. It appears while the folder changed recently. |
 
-**Delete** is off until you name the watched directories where it is allowed:
+Deleting is off until you name the watched directories where it is allowed:
 
 ```yaml
 AUTOMATION_LEFTOVER_DELETE_ROOTS: /media/downloads
@@ -92,9 +93,13 @@ AUTOMATION_LEFTOVER_DELETE_ROOTS: /media/downloads
 Separate several directories with colons. Leave out torrent directories, because a
 torrent client can still manage the remaining files.
 
-A folder can be deleted once nothing in it has changed for an hour, so that a download
-in progress is left alone. Nothing is deleted if the files changed after the page showed
-them, or if there are more than 50. The sidecar never deletes subfolders, media files,
+**Delete** appears once nothing in the folder has changed for an hour, so that a download
+in progress is left alone. Set `AUTOMATION_LEFTOVER_DELETE_WAIT_SECONDS` to change the
+wait, or to `0` for none. Before you use **Delete now**, check that nothing is still being
+downloaded to the folder.
+
+Nothing is deleted if the files changed after the page showed them, or if there are
+more than 50. The sidecar never deletes subfolders, media files,
 or a folder on another volume. To see what was deleted, use the
 [directory report](operations.md).
 

@@ -26,7 +26,7 @@ REFUSED = {
     'folder_changed': 'The files changed after they were shown. Run --leftovers again and check them.',
     'location_not_allowed': 'Deleting is not allowed here. Set AUTOMATION_LEFTOVER_DELETE_ROOTS to allow it.',
     'too_many_files': f'The folder has more than {folder_review.MAX_FILES} files. Delete them yourself.',
-    'changed_recently': 'Something in the folder changed less than an hour ago. Try again later.',
+    'changed_recently': 'Something in the folder changed recently. Try again after the time in delete_after, or add --now.',
 }
 
 
@@ -249,11 +249,12 @@ def configured_media():
 
 
 def configured_review(media):
-    from automation import APPLY, EXTENSIONS, LEFTOVER_DELETE_ROOTS, STABLE
+    from automation import APPLY, EXTENSIONS, LEFTOVER_DELETE_ROOTS, LEFTOVER_DELETE_WAIT, STABLE
 
     return folder_review.FolderReview(
         DirectoryReports(media, EXTENSIONS, STABLE),
         folder_review.delete_roots(LEFTOVER_DELETE_ROOTS, media.roots), manage=APPLY,
+        wait=folder_review.delete_wait(LEFTOVER_DELETE_WAIT),
     )
 
 
@@ -291,7 +292,7 @@ def review_folders(db, args):
         review.act(db, path, fingerprint, 'keep', now=now)
         print(json.dumps(dict(path=path, kept=True)))
         return
-    result = review.act(db, path, fingerprint, 'delete', now=now)
+    result = review.act(db, path, fingerprint, 'delete', now=now, skip_wait=args.now)
     print(json.dumps(dict(path=path, **result)))
     if result['stopped']:
         raise SystemExit(f"Stopped after deleting {result['removed']} of {result['total']} files. "
@@ -331,9 +332,10 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     modes.add_argument('--preview-cleanup', action='store_true', help='recheck older empty directory reports')
     parser.add_argument('--grace-seconds', type=float, help='minimum age for a cleanup candidate (default: 3600)')
     parser.add_argument('--confirm', metavar='FINGERPRINT', help='delete the files shown with this fingerprint')
+    parser.add_argument('--now', action='store_true', help='delete without waiting until the folder has been unchanged for a while')
     args = parser.parse_args(argv)
-    if args.confirm is not None and not args.delete:
-        parser.error('--confirm requires --delete')
+    if (args.confirm is not None or args.now) and not args.delete:
+        parser.error('--confirm and --now require --delete')
     grace_seconds = directory_cleanup.DEFAULT_GRACE if args.grace_seconds is None else args.grace_seconds
     if args.grace_seconds is not None:
         if not args.preview_cleanup:

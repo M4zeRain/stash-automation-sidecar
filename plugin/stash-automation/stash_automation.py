@@ -68,8 +68,9 @@ def build_request(args):
             return '/v1/folders?' + urlencode({'view': view, 'limit': PAGE, 'offset': offset}), None
     if operation == 'folder' and args.get('action') in FOLDER_ACTIONS:
         body = {name: args.get(name) for name in ('path', 'fingerprint', 'action')}
-        if all(isinstance(value, str) for value in body.values()):
-            return '/v1/folders', body
+        skip_wait = args.get('skip_wait', False)
+        if all(isinstance(value, str) for value in body.values()) and isinstance(skip_wait, bool):
+            return '/v1/folders', {**body, 'skip_wait': True} if skip_wait else body
     raise Problem('bad_request')
 
 

@@ -36,7 +36,7 @@ docker compose exec -T stash-automation python -m
 | **Regenerate** | `subtitle_maintenance regenerate --file-id 123 --apply` |
 | **Folders** | `directory_reports --leftovers` |
 | **Keep** and **Show again** | `directory_reports --keep FOLDER` and `--show-again FOLDER` |
-| **Delete** | `directory_reports --delete FOLDER`, then the same with `--confirm` |
+| **Delete** and **Delete now** | `directory_reports --delete FOLDER`, then the same with `--confirm`, and `--now` to skip the wait |
 
 The commands with `--apply` need all subtitle work
 [paused](#pause-subtitle-work) first. Without `--apply` they only show what would happen.
@@ -473,6 +473,10 @@ docker compose exec -T stash-automation python -m directory_reports --delete '/m
 
 This permanently deletes the files shown, and the folder if it is empty then. If the
 files changed after the preview, nothing is deleted.
+
+A folder must be unchanged for an hour first, or for the time you set in
+`AUTOMATION_LEFTOVER_DELETE_WAIT_SECONDS`. To delete it sooner, check that nothing is
+still being downloaded to it and add `--now` to the second command.
 
 To see the last 500 deletions, newest first, run:
 

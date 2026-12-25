@@ -34,7 +34,7 @@ class FolderFixture(unittest.TestCase):
         self.enterContext(patch.object(automation, 'ROOTS', (self.root, self.torrents)))
         self.watcher = automation.Handler(self.reports)
         self.review = folder_review.FolderReview(self.reports, (self.root,), manage=True)
-        self.later = time.time() + folder_review.QUIET_SECONDS + 60
+        self.later = time.time() + folder_review.DEFAULT_WAIT + 60
         self.folder = self.leftovers('download')
 
     def leftovers(self, name, files=('info.nfo', 'notes.txt'), root=None):
@@ -57,11 +57,11 @@ class FolderFixture(unittest.TestCase):
         record, = self.page(view, **options)['folders']
         return record
 
-    def act(self, action, folder=None, *, fingerprint=None, now=None):
+    def act(self, action, folder=None, *, fingerprint=None, now=None, **options):
         folder = folder or self.folder
         if fingerprint is None:
             fingerprint = next(record['fingerprint'] for record in self.page()['folders'] if record['path'] == str(folder))
-        return self.review.act(self.db, str(folder), fingerprint, action, now=now or self.later)
+        return self.review.act(self.db, str(folder), fingerprint, action, now=now or self.later, **options)
 
     def refused(self, code, *args, **options):
         with self.assertRaises(folder_review.Refused) as caught:
@@ -131,6 +131,40 @@ class FolderReviewTests(FolderFixture):
         for folder, count in ((self.folder, 2), (torrent, 2), (many, folder_review.MAX_FILES + 1)):
             self.assertEqual(len(list(folder.iterdir())), count)
         self.assertEqual(list(folder_review.history(self.db)), [])
+
+    def test_the_wait_can_be_changed(self):
+        now = time.time() + 60
+        self.assertEqual(self.only(now=now)['reason'], 'changed_recently')
+        self.review.wait = 120
+        record = self.only(now=now)
+        self.assertEqual((record['reason'], record['delete_after']), ('changed_recently', record['changed_at'] + 120))
+        self.review.wait = 30
+        self.assertEqual((self.only(now=now)['delete'], self.only(now=now)['reason']), (True, None))
+        self.assertEqual(self.act('delete', now=now)['removed'], 2)
+
+    def test_without_a_wait_a_folder_can_be_deleted_at_once(self):
+        self.review.wait = 0
+        # A clock that was set back must not bring the wait back.
+        self.assertEqual(self.act('delete', now=time.time() - 60)['removed'], 2)
+
+    def test_the_wait_can_be_skipped_but_not_the_other_checks(self):
+        now = time.time()
+        torrent = self.leftovers('torrent', root=self.torrents)
+        many = self.leftovers('many', [f'{number}.txt' for number in range(folder_review.MAX_FILES + 1)])
+        self.refused('changed_recently', 'delete', now=now)
+        self.refused('location_not_allowed', 'delete', torrent, now=now, skip_wait=True)
+        self.refused('too_many_files', 'delete', many, now=now, skip_wait=True)
+        self.refused('folder_changed', 'delete', now=now, skip_wait=True, fingerprint='0' * 64)
+        self.assertEqual(self.act('delete', now=now, skip_wait=True)['removed'], 2)
+        self.assertFalse(self.folder.exists())
+
+    def test_the_configured_wait(self):
+        for text, expected in (('', 3600), ('0', 0), ('900', 900), ('1.5', 1.5)):
+            with self.subTest(text=text):
+                self.assertEqual(folder_review.delete_wait(text), expected)
+        for text in ('-1', 'nan', 'inf', 'soon'):
+            with self.subTest(text=text), self.assertLogs('stash-automation.folders', 'ERROR'):
+                self.assertEqual(folder_review.delete_wait(text), 3600)
 
     def only_for(self, folder):
         return next(record for record in self.page()['folders'] if record['path'] == str(folder))
@@ -379,10 +413,26 @@ class FolderCommandTests(FolderFixture):
         shown, = self.run_command('--delete', torrent)
         self.stopped('AUTOMATION_LEFTOVER_DELETE_ROOTS', '--delete', torrent, '--confirm', shown['fingerprint'])
         shown, = self.run_command('--delete', self.folder)
-        self.stopped('hour', '--delete', self.folder, '--confirm', shown['fingerprint'], now=time.time())
+        self.stopped('recently', '--delete', self.folder, '--confirm', shown['fingerprint'], now=time.time())
         with patch.object(automation, 'APPLY', False):
             self.stopped('dry-run', '--delete', self.folder, '--confirm', shown['fingerprint'])
         self.assertEqual([len(list(folder.iterdir())) for folder in (torrent, self.folder)], [2, 2])
+
+    def test_delete_now_skips_the_wait(self):
+        now = time.time()
+        shown, = self.run_command('--delete', self.folder, now=now)
+        self.assertEqual(shown['reason'], 'changed_recently')
+        self.stopped('--now', '--delete', self.folder, '--confirm', shown['fingerprint'], now=now)
+        result, = self.run_command('--delete', self.folder, '--confirm', shown['fingerprint'], '--now', now=now)
+        self.assertEqual((result['removed'], self.folder.exists()), (2, False))
+
+    def test_now_alone_still_only_previews(self):
+        self.run_command('--delete', self.folder, '--now')
+        self.assertEqual(len(list(self.folder.iterdir())), 2)
+
+    def test_commands_use_the_configured_wait(self):
+        with patch.object(automation, 'LEFTOVER_DELETE_WAIT', '0'):
+            self.assertTrue(self.run_command('--leftovers', now=time.time())[0]['delete'])
 
     def test_a_deletion_that_stopped_early_is_an_error(self):
         shown, = self.run_command('--delete', self.folder)
@@ -414,6 +464,7 @@ class FolderCommandTests(FolderFixture):
     def test_confirm_needs_delete(self):
         with patch('sys.stderr', io.StringIO()):
             self.stopped('2', '--keep', self.folder, '--confirm', '0' * 64)
+            self.stopped('2', '--keep', self.folder, '--now')
 
 
 if __name__ == '__main__':

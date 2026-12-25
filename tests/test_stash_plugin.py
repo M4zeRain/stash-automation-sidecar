@@ -85,6 +85,8 @@ class StashPluginTests(unittest.TestCase):
             (dict(operation='retry_failed'), '/v1/retry', {'all_failed': True}),
             (dict(operation='folder', path='/media/ž', fingerprint='0a', action='keep'), '/v1/folders',
              {'path': '/media/ž', 'fingerprint': '0a', 'action': 'keep'}),
+            (dict(operation='folder', path='/media', fingerprint='0a', action='delete', skip_wait=True), '/v1/folders',
+             {'path': '/media', 'fingerprint': '0a', 'action': 'delete', 'skip_wait': True}),
         ):
             with self.subTest(args):
                 self.sidecar.requests.clear()
@@ -144,6 +146,7 @@ class StashPluginTests(unittest.TestCase):
                      dict(operation='folder', path=7, fingerprint='0a', action='keep'),
                      dict(operation='folder', path='/media', fingerprint='0a', action='purge'),
                      dict(operation='folder', path='/media', action='delete'),
+                     dict(operation='folder', path='/media', fingerprint='0a', action='delete', skip_wait='yes'),
                      dict(operation='delete'), dict(operation='jobs'), dict(operation='jobs', state='a&b=c'),
                      dict(operation='jobs', state='failed', offset=-1), dict(operation='jobs', state='failed', offset='x'),
                      dict(operation='files'), dict(operation='files', ids='7'), dict(operation='files', ids=['../status']),
