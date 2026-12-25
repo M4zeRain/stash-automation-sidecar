@@ -28,6 +28,10 @@ class CaptionFixture(unittest.TestCase):
     """A queue with published captions, shared with the request tests."""
 
     def setUp(self):
+        # The real detector is only installed on x86_64. These tests supply their own measurements.
+        detector = patch.object(subtitle_speech, 'detector')
+        detector.start()
+        self.addCleanup(detector.stop)
         self.temp = Path(self.enterContext(TemporaryDirectory()))
         self.root = self.temp / 'media'
         self.root.mkdir()

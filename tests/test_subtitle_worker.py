@@ -169,7 +169,8 @@ class WorkerTests(unittest.TestCase):
 
     def test_missing_detector_turns_the_speech_check_off(self):
         config = replace(self.config, min_speech_seconds=0.5)
-        self.assertEqual(subtitle_worker.with_detector(config), config)
+        with patch.object(subtitle_speech, 'detector'):
+            self.assertEqual(subtitle_worker.with_detector(config), config)
         with patch.object(subtitle_speech, 'detector', side_effect=RuntimeError('fixture')):
             with self.assertLogs('stash-automation.subtitles', 'WARNING'):
                 self.assertEqual(subtitle_worker.with_detector(config).min_speech_seconds, 0)
