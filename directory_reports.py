@@ -1,4 +1,4 @@
-"""Report directories affected by media events without changing their contents."""
+"""Report directories affected by media events, and manage folders with leftover files."""
 
 import argparse
 from contextlib import closing
@@ -17,6 +17,16 @@ import folder_review
 from subtitle_files import valid_text
 
 log = logging.getLogger(__name__)
+
+REFUSED = {
+    'changes_off': 'The sidecar is in dry-run mode. Set AUTOMATION_APPLY=1 first.',
+    'storage_unavailable': 'The media storage is not available. Check the media sentinel and the watched directories.',
+    'not_listed': 'The folder is not in this list. Run --leftovers or --kept, and use the path shown there.',
+    'folder_changed': 'The files changed after they were shown. Run --leftovers again and check them.',
+    'location_not_allowed': 'Deleting is not allowed here. Set AUTOMATION_LEFTOVER_DELETE_ROOTS to allow it.',
+    'too_many_files': f'The folder has more than {folder_review.MAX_FILES} files. Delete them yourself.',
+    'changed_recently': 'Something in the folder changed less than an hour ago. Try again later.',
+}
 
 
 def initialize(db):
@@ -237,6 +247,52 @@ def configured_media():
     return Media(ROOTS, MEDIA_SENTINEL)
 
 
+def configured_review(media):
+    from automation import APPLY, EXTENSIONS, LEFTOVER_DELETE_ROOTS, STABLE
+
+    return folder_review.FolderReview(
+        DirectoryReports(media, EXTENSIONS, STABLE),
+        folder_review.delete_roots(LEFTOVER_DELETE_ROOTS, media.roots), manage=APPLY,
+    )
+
+
+def review_folders(db, args):
+    """List folders with leftover files, or carry out a choice about one of them."""
+    review = configured_review(configured_media())
+    now = time.time()
+
+    def folders(view):
+        return review.page(db, view, limit=-1, offset=0, now=now)['folders']
+
+    if args.leftovers or args.kept:
+        for record in folders('review' if args.leftovers else 'kept'):
+            print(json.dumps(record))
+        return
+    path = str(Path(args.keep or args.show_again or args.delete))
+    if args.show_again:
+        review.act(db, path, None, 'show', now=now)
+        print(json.dumps(dict(path=path, kept=False)))
+        return
+    fingerprint = args.confirm
+    if fingerprint is None:
+        record = next((record for record in folders('review') if record['path'] == path), None)
+        if record is None:
+            raise folder_review.Refused('not_listed')
+        if args.delete:
+            print(json.dumps(record))
+            return
+        fingerprint = record['fingerprint']
+    if args.keep:
+        review.act(db, path, fingerprint, 'keep', now=now)
+        print(json.dumps(dict(path=path, kept=True)))
+        return
+    result = review.act(db, path, fingerprint, 'delete', now=now)
+    print(json.dumps(dict(path=path, **result)))
+    if result['stopped']:
+        raise SystemExit(f"Stopped after deleting {result['removed']} of {result['total']} files. "
+                         'Run --leftovers to see what is left.')
+
+
 def print_cleanup_queue(db):
     from automation import APPLY, EMPTY_DIRECTORY_CLEANUP
 
@@ -261,10 +317,18 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
     modes.add_argument('--audit-empty', action='store_true', help='find existing empty watched subdirectories')
     modes.add_argument('--cleanup-history', action='store_true', help='show recent automatic directory removals')
     modes.add_argument('--cleanup-queue', action='store_true', help='show the automatic cleanup queue')
-    modes.add_argument('--deleted-files', action='store_true', help='show files deleted from the plugin page')
+    modes.add_argument('--deleted-files', action='store_true', help='show leftover files that were deleted')
+    modes.add_argument('--leftovers', action='store_true', help='list folders with leftover files, and their files')
+    modes.add_argument('--kept', action='store_true', help='list folders hidden with --keep')
+    modes.add_argument('--keep', metavar='FOLDER', help='hide a folder until its files change')
+    modes.add_argument('--show-again', metavar='FOLDER', help='put a kept folder back in the list')
+    modes.add_argument('--delete', metavar='FOLDER', help='preview a folder, or delete its files with --confirm')
     modes.add_argument('--preview-cleanup', action='store_true', help='recheck older empty directory reports')
     parser.add_argument('--grace-seconds', type=float, help='minimum age for a cleanup candidate (default: 3600)')
+    parser.add_argument('--confirm', metavar='FINGERPRINT', help='delete the files shown with this fingerprint')
     args = parser.parse_args(argv)
+    if args.confirm is not None and not args.delete:
+        parser.error('--confirm requires --delete')
     grace_seconds = directory_cleanup.DEFAULT_GRACE if args.grace_seconds is None else args.grace_seconds
     if args.grace_seconds is not None:
         if not args.preview_cleanup:
@@ -279,8 +343,10 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
             raise SystemExit(f'Empty-directory audit incomplete. {exc}') from exc
         return
 
+    review = args.leftovers or args.kept or args.keep or args.show_again or args.delete
+    mode = 'rw' if args.keep or args.show_again or args.confirm else 'ro'
     try:
-        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
+        with closing(sqlite3.connect(f'{db_path.as_uri()}?mode={mode}', uri=True, timeout=5)) as db:
             if args.cleanup_queue:
                 print_cleanup_queue(db)
                 return
@@ -290,6 +356,9 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                 return
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='directory_reports'").fetchone() is None:
                 print("Directory reporting has not been enabled for this database.")
+                return
+            if review:
+                review_folders(db, args)
                 return
             if args.preview_cleanup:
                 for path, observed_at in preview_cleanup(
@@ -301,6 +370,8 @@ def main(argv=None, *, db_path=Path('/config/state.db')):
                 "SELECT path, finding, observed_at FROM directory_reports ORDER BY path"
             ):
                 print(json.dumps(dict(path=path, finding=finding, observed_at=observed_at)))
+    except folder_review.Refused as exc:
+        raise SystemExit(REFUSED[exc.code]) from exc
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise SystemExit(f'Could not read directory reports. {exc}') from exc
 

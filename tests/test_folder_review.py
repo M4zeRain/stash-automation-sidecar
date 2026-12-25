@@ -1,4 +1,6 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import io
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -15,7 +17,7 @@ import folder_review
 from subtitle_files import Media
 
 
-class FolderReviewTests(unittest.TestCase):
+class FolderFixture(unittest.TestCase):
     def setUp(self):
         self.temp = Path(self.enterContext(TemporaryDirectory()))
         self.root = self.temp / 'external'
@@ -66,6 +68,8 @@ class FolderReviewTests(unittest.TestCase):
             self.act(*args, **options)
         self.assertEqual(caught.exception.code, code)
 
+
+class FolderReviewTests(FolderFixture):
     def test_folders_are_listed_with_their_files(self):
         other = self.leftovers('another', ('cover.txt',), self.torrents)
         page = self.page()
@@ -313,6 +317,94 @@ class FolderReviewTests(unittest.TestCase):
     def test_a_file_name_that_is_not_valid_text_can_be_deleted(self):
         Path(os.fsdecode(os.fsencode(self.folder) + b'/bad-\xff.txt')).touch()
         self.assertEqual(self.act('delete')['removed'], 3)
+
+
+class FolderCommandTests(FolderFixture):
+    """The same choices from the command line, for a sidecar without the plugin."""
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (('MEDIA_SENTINEL', self.sentinel), ('LEFTOVER_DELETE_ROOTS', str(self.root)), ('APPLY', True)):
+            self.enterContext(patch.object(automation, name, value))
+
+    def run_command(self, *args, now=None):
+        output = io.StringIO()
+        with patch.object(directory_reports.time, 'time', return_value=now or self.later), redirect_stdout(output):
+            directory_reports.main([str(arg) for arg in args], db_path=self.temp / 'state.db')
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def stopped(self, text, *args, **options):
+        with self.assertRaises(SystemExit) as caught:
+            self.run_command(*args, **options)
+        self.assertIn(text, str(caught.exception))
+
+    def test_list_shows_the_same_folders_as_the_plugin(self):
+        self.leftovers('another', ('cover.txt',), self.torrents)
+        self.assertEqual(self.run_command('--leftovers'), self.page()['folders'])
+        self.assertEqual(self.run_command('--kept'), [])
+
+    def test_the_list_is_not_cut_off(self):
+        for number in range(60):
+            self.leftovers(f'more-{number}', ('a.txt',))
+        self.assertEqual(len(self.run_command('--leftovers')), 61)
+
+    def test_delete_previews_until_it_is_confirmed(self):
+        before = list(self.db.iterdump())
+        shown, = self.run_command('--delete', self.folder)
+        self.assertEqual(shown, self.only())
+        self.assertEqual(list(self.db.iterdump()), before)
+        self.assertEqual(len(list(self.folder.iterdir())), 2)
+        self.assertEqual(self.run_command('--delete', f'{self.folder}/', '--confirm', shown['fingerprint']),
+                         [{'path': str(self.folder), 'removed': 2, 'total': 2, 'folder_removed': True, 'stopped': None}])
+        self.assertFalse(self.folder.exists())
+        self.assertEqual(next(folder_review.history(self.db))['removed'], 2)
+
+    def test_delete_refuses_files_that_changed_after_the_preview(self):
+        shown, = self.run_command('--delete', self.folder)
+        (self.folder / 'added.txt').touch()
+        self.stopped('files changed', '--delete', self.folder, '--confirm', shown['fingerprint'])
+        self.assertEqual(len(list(self.folder.iterdir())), 3)
+
+    def test_delete_keeps_the_limits_of_the_plugin(self):
+        torrent = self.leftovers('torrent', root=self.torrents)
+        shown, = self.run_command('--delete', torrent)
+        self.stopped('AUTOMATION_LEFTOVER_DELETE_ROOTS', '--delete', torrent, '--confirm', shown['fingerprint'])
+        shown, = self.run_command('--delete', self.folder)
+        self.stopped('hour', '--delete', self.folder, '--confirm', shown['fingerprint'], now=time.time())
+        with patch.object(automation, 'APPLY', False):
+            self.stopped('dry-run', '--delete', self.folder, '--confirm', shown['fingerprint'])
+        self.assertEqual([len(list(folder.iterdir())) for folder in (torrent, self.folder)], [2, 2])
+
+    def test_a_deletion_that_stopped_early_is_an_error(self):
+        shown, = self.run_command('--delete', self.folder)
+        with patch.object(folder_review.os, 'unlink', side_effect=PermissionError('fixture')):
+            with self.assertLogs('stash-automation.folders', 'WARNING'):
+                self.stopped('0 of 2', '--delete', self.folder, '--confirm', shown['fingerprint'])
+
+    def test_keep_and_show_again(self):
+        self.assertEqual(self.run_command('--keep', self.folder), [{'path': str(self.folder), 'kept': True}])
+        self.assertEqual(self.run_command('--leftovers'), [])
+        self.assertEqual([record['path'] for record in self.run_command('--kept')], [str(self.folder)])
+        self.stopped('not in this list', '--delete', self.folder)
+        self.stopped('not in this list', '--keep', self.folder)
+        self.assertEqual(self.run_command('--show-again', self.folder), [{'path': str(self.folder), 'kept': False}])
+        self.assertEqual(len(self.run_command('--leftovers')), 1)
+        self.stopped('not in this list', '--show-again', self.folder)
+
+    def test_an_unlisted_folder_is_refused(self):
+        other = self.root / 'other'
+        other.mkdir()
+        (other / 'notes.txt').touch()
+        self.stopped('not in this list', '--delete', other)
+        self.stopped('not in this list', '--delete', other, '--confirm', '0' * 64)
+
+    def test_unavailable_storage_stops_the_command(self):
+        self.sentinel.unlink()
+        self.stopped('storage', '--leftovers')
+
+    def test_confirm_needs_delete(self):
+        with patch('sys.stderr', io.StringIO()):
+            self.stopped('2', '--keep', self.folder, '--confirm', '0' * 64)
 
 
 if __name__ == '__main__':

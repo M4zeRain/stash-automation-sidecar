@@ -9,7 +9,7 @@ services:
       STASH_URL: "${STASH_URL:-http://stash:9999/graphql}"
       AUTOMATION_MEDIA_ROOTS: "${MEDIA_CONTAINER_PATH:-/media/library}"
       AUTOMATION_APPLY: "${AUTOMATION_APPLY:-0}"
-      # Lets the Stash plugin reach the sidecar. Do not publish this port on the host.
+      # Only for the optional Stash plugin. Do not publish this port on the host.
       AUTOMATION_API_PORT: "9998"
     volumes:
       - state:/config

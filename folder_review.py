@@ -179,7 +179,7 @@ class FolderReview:
         return None
 
     def act(self, db, path, fingerprint, action, *, now):
-        """Carry out a choice made on the plugin page."""
+        """Carry out a choice made on the plugin page or the command line."""
         if not self.manage:
             raise Refused('changes_off')
         with self.lock:
@@ -233,7 +233,7 @@ class FolderReview:
                     db.execute('DELETE FROM directory_reports WHERE path=?', (str(path),))
         except sqlite3.Error:
             log.exception('Could not record what was deleted in %s', path)
-        log.info('Deleted %d of %d leftover files from Stash%s: %s', removed, len(files),
+        log.info('Deleted %d of %d leftover files%s: %s', removed, len(files),
                  ' and their folder' if folder_removed else '', path)
         return dict(removed=removed, total=len(files), folder_removed=folder_removed, stopped=stopped)
 

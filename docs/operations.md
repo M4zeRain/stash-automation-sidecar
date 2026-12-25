@@ -16,6 +16,35 @@ Read the log with `docker compose logs --tail 20 stash-automation`.
 
 Run `docker compose up -d` after you change `.env`.
 
+## Manage it without the plugin
+
+The [Stash plugin](plugin.md) is optional. Each of its buttons has a command. Run them
+from the folder with the sidecar's Compose file, and put this in front:
+
+```sh
+docker compose exec -T stash-automation python -m
+```
+
+| Plugin | Command |
+| --- | --- |
+| Queue status | `subtitle_maintenance queue` |
+| Waiting, failed, skipped, or finished videos | `subtitle_maintenance jobs --status failed` |
+| **Pause** and **Resume** | `subtitle_maintenance pause all` and `subtitle_maintenance resume` |
+| **Retry** and **Retry all** | `subtitle_maintenance requeue --file-id 123 --apply` or `--status failed --apply` |
+| **Remove** | `subtitle_maintenance remove-caption --file-id 123 --apply` |
+| **Restore** and **Use previous** | `subtitle_maintenance restore-caption --file-id 123 --apply` |
+| **Regenerate** | `subtitle_maintenance regenerate --file-id 123 --apply` |
+| **Folders** | `directory_reports --leftovers` |
+| **Keep** and **Show again** | `directory_reports --keep FOLDER` and `--show-again FOLDER` |
+| **Delete** | `directory_reports --delete FOLDER`, then the same with `--confirm` |
+
+The commands with `--apply` need all subtitle work
+[paused](#pause-subtitle-work) first. Without `--apply` they only show what would happen.
+
+A file ID is Stash's number for the video file, not for the scene. To find it, run
+`subtitle_maintenance jobs --status finished --scene-ids`, which lists each file ID with
+its path and scene.
+
 ## Maintenance schedule
 
 Set `AUTOMATION_MAINTENANCE=1` to enable scheduled work in apply mode. Set
@@ -411,11 +440,41 @@ leftovers.
 
 The report covers events seen while tracking is enabled. It keeps past
 observations in SQLite across restarts. Confirm the directory's current
-contents before acting on a report. Directory reporting makes no changes
+contents before acting on a report. Reporting itself makes no changes
 to media, subtitles or Stash.
 
-The [Stash plugin](plugin.md) lists folders with leftovers and can delete their
-files where you allow it. To see the last 500 deletions, newest first, run:
+### Review folders with leftover files
+
+You can do this in the [Stash plugin](plugin.md#review-folders-with-leftover-files) or
+with commands. The same limits apply to both.
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --leftovers
+```
+
+Each JSON line has a folder, its files, and a `fingerprint` of them. `reason` says why the
+folder cannot be deleted now, and is `null` if it can.
+
+To hide a folder until its files change, use `--keep`. `--kept` lists the hidden folders,
+and `--show-again` puts one back.
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --keep '/media/library/example'
+```
+
+To delete the files, first name their watched directory in
+`AUTOMATION_LEFTOVER_DELETE_ROOTS`. Then preview the folder, check the files, and repeat
+the command with the fingerprint it showed.
+
+```sh
+docker compose exec -T stash-automation python -m directory_reports --delete '/media/library/example'
+docker compose exec -T stash-automation python -m directory_reports --delete '/media/library/example' --confirm FINGERPRINT
+```
+
+This permanently deletes the files shown, and the folder if it is empty then. If the
+files changed after the preview, nothing is deleted.
+
+To see the last 500 deletions, newest first, run:
 
 ```sh
 docker compose exec -T stash-automation python -m directory_reports --deleted-files
@@ -423,7 +482,9 @@ docker compose exec -T stash-automation python -m directory_reports --deleted-fi
 
 Each JSON line has the folder, the file names, and the start time as Unix seconds.
 `removed` is the number of files that were deleted, in the order listed. It is `null`
-if the sidecar stopped before it finished.
+if the deletion was interrupted.
+
+### Find older empty directories
 
 To find empty directories that predate tracking, run a one-time audit.
 
