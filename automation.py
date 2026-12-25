@@ -30,7 +30,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.11'
+VERSION = '4.11.1'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -162,10 +162,10 @@ def gql(query, variables=None):
 
 
 def has_phash(scene_id):
-    """Read pHash status from Stash, not our own cached scene data."""
+    """Read pHash status from Stash, not our own cached scene data. None means Stash has no such scene."""
     scene = gql(FILE_HASHES, {'id': str(scene_id)})['findScene']
     if not scene:
-        return False
+        return None
     return any(fp.get('type', '').lower() == 'phash'
                for file in scene.get('files') or []
                for fp in file.get('fingerprints') or [])
@@ -512,7 +512,7 @@ def schedule_maintenance(db):
         log.info('Maintenance scheduled: %s', name)
 
 
-def retry_caption_scan(db, rowid, *, charged_attempt=None):
+def retry_task(db, rowid, *, charged_attempt=None):
     with db:
         db.execute('''
             UPDATE tasks SET status=CASE WHEN dirty=1 OR COALESCE(?, attempts) < 4 THEN 'pending' ELSE 'failed' END,
@@ -521,17 +521,69 @@ def retry_caption_scan(db, rowid, *, charged_attempt=None):
         ''', (charged_attempt, charged_attempt, time.time(), rowid))
 
 
+def recover_task(db, rowid, kind, target, *, charged_attempt=None):
+    """Stash lost track of a job, usually because it restarted. Submit it again, up to four times in all."""
+    if kind not in ('scan', 'caption_scan', 'clean', 'generate', 'identify'):
+        update_task(db, rowid, 'failed')
+        log.warning('Stash has no record of the %s job; it waits for its next scheduled time', kind)
+        return
+    retry_task(db, rowid, charged_attempt=charged_attempt)
+    if db.execute('SELECT status FROM tasks WHERE id=?', (rowid,)).fetchone()[0] == 'pending':
+        log.warning('Stash has no record of the %s job for %s; submitting it again', kind, target)
+        return
+    if kind in ('generate', 'identify'):  # A pending scene would queue it again straight away.
+        db.execute('UPDATE scenes SET status=? WHERE id=?',
+                   ('phash_missing' if kind == 'generate' else 'attempted', target))
+        db.commit()
+    log.error('Stash lost the %s job for %s several times; giving up', kind, target)
+
+
+def release_lost_tasks(db):
+    """Version 4.11 and earlier left a lost job as 'unknown', which nothing ever picked up again."""
+    for row in db.execute("SELECT id,kind,target FROM tasks WHERE status='unknown'").fetchall():
+        recover_task(db, *row)
+
+
+def queue_new_scenes(db):
+    for (scene_id,) in db.execute("SELECT id FROM scenes WHERE status='pending'").fetchall():
+        phash = has_phash(scene_id)
+        if phash is None:
+            with db:
+                db.execute("UPDATE scenes SET status='removed' WHERE id=?", (scene_id,))
+                db.execute("UPDATE tasks SET status='finished' WHERE kind IN ('generate','identify') AND target=? "
+                           "AND status='pending'", (scene_id,))
+            log.info('Scene %s is no longer in Stash; it will not be identified', scene_id)
+        else:
+            queue(db, 'identify' if phash else 'generate', scene_id)
+
+
+def next_task(db):
+    """The first pending task that can start now. One that has to wait must not hold up the others."""
+    rows = db.execute('''
+        SELECT id,kind,target,attempts,updated_at FROM tasks WHERE status='pending'
+        AND (kind != 'caption_scan' OR (? AND (attempts=0 OR updated_at + min(900, 30 * (1 << attempts)) <= ?)))
+        ORDER BY CASE kind WHEN 'scan' THEN 0 WHEN 'generate' THEN 1 WHEN 'identify' THEN 2 WHEN 'backup' THEN 3
+            WHEN 'caption_scan' THEN 5 ELSE 4 END,updated_at
+    ''', (SUBTITLES_ENABLED and APPLY, time.time())).fetchall()
+    for row in rows:
+        _, kind, target, _, updated = row
+        if kind in ('generate', 'identify'):
+            scene = db.execute('SELECT path FROM scenes WHERE id=?', (target,)).fetchone()
+            if not scene or not file_stable(scene[0]):
+                continue
+        elif kind == 'clean' and CLEAN_MODE != 'off' and time.time() - updated < CLEAN_DELAY:
+            continue
+        return row
+    return None
+
+
 def advance(db):
     active = gql(JOBS)['jobQueue'] or []
     for row in db.execute("SELECT id,kind,target,job_id FROM tasks WHERE status='running'").fetchall():
         rowid, kind, target, jobid = row
         result = gql(JOB, {'input': {'id': str(jobid)}})['findJob']
         if result is None:
-            if kind == 'caption_scan':
-                retry_caption_scan(db, rowid)
-            else:
-                update_task(db, rowid, 'unknown', jobid)
-                log.warning('Job %s missing: %s %s; manual review required', jobid, kind, target)
+            recover_task(db, rowid, kind, target)
         elif result['status'] == 'FINISHED':
             dirty = db.execute('SELECT dirty FROM tasks WHERE id=?', (rowid,)).fetchone()[0]
             if kind in ('scan', 'caption_scan') and dirty:
@@ -557,47 +609,28 @@ def advance(db):
                 log.info('Finished %s job %s for %s', kind, jobid, target)
         elif result['status'] in ('FAILED', 'CANCELLED'):
             if kind == 'caption_scan':
-                retry_caption_scan(db, rowid)
+                retry_task(db, rowid)
             else:
                 update_task(db, rowid, 'failed', jobid)
             log.error('Failed %s job %s: %s', kind, jobid, result.get('error'))
     if active or db.execute("SELECT 1 FROM tasks WHERE status='running'").fetchone():
         return
-    row = db.execute('''
-        SELECT id,kind,target,attempts,updated_at FROM tasks WHERE status='pending'
-        AND (kind != 'caption_scan' OR (? AND (attempts=0 OR updated_at + min(900, 30 * (1 << attempts)) <= ?)))
-        ORDER BY CASE kind WHEN 'scan' THEN 0 WHEN 'generate' THEN 1 WHEN 'identify' THEN 2 WHEN 'backup' THEN 3
-            WHEN 'caption_scan' THEN 5 ELSE 4 END,updated_at LIMIT 1
-    ''', (SUBTITLES_ENABLED and APPLY, time.time())).fetchone()
+    row = next_task(db)
     if row is None:
         return
-    rowid, kind, target, attempts, updated = row
+    rowid, kind, target, attempts, _ = row
     if kind == 'scan' and not Path(target).is_dir():
         update_task(db, rowid, 'finished')
         return
     if kind in ('identify', 'generate'):
-        scene = db.execute('SELECT path FROM scenes WHERE id=?', (target,)).fetchone()
-        if (
-            not scene
-            or not file_stable(scene[0])
-            or db.execute("SELECT 1 FROM tasks WHERE kind='scan' AND status IN ('pending','running','unknown')").fetchone()
-        ):
-            # Leave the scene queued and let an independent backup proceed.
-            backup = db.execute(
-                "SELECT id,kind,target,attempts,updated_at FROM tasks "
-                "WHERE status='pending' AND kind='backup' ORDER BY updated_at LIMIT 1"
-            ).fetchone()
-            if backup is None:
-                return
-            rowid, kind, target, attempts, updated = backup
-        elif kind == 'generate' and has_phash(target):
+        if kind == 'generate' and has_phash(target):
             update_task(db, rowid, 'finished')
             queue(db, 'identify', target)
             log.info('Scene %s already has pHash; skipping generation', target)
             return
         elif kind == 'identify' and not has_phash(target):
             previous = db.execute("SELECT status FROM tasks WHERE kind='generate' AND target=?", (target,)).fetchone()
-            if previous and previous[0] in ('finished', 'failed', 'unknown'):
+            if previous and previous[0] in ('finished', 'failed'):
                 db.execute("UPDATE scenes SET status='phash_missing' WHERE id=?", (target,))
                 db.commit()
                 update_task(db, rowid, 'held')
@@ -612,8 +645,6 @@ def advance(db):
             update_task(db, rowid, 'held')
             return
         if kind == 'clean':
-            if time.time() - updated < CLEAN_DELAY:
-                return
             try:
                 cleanup_safe(target, CLEAN_MODE == 'apply')
             except RuntimeError as exc:
@@ -646,10 +677,10 @@ def advance(db):
             jobid = gql(SCAN, {'input': {'paths': [target], **CAPTION_SCAN_OPTIONS}})['metadataScan']
         except (RuntimeError, ValueError, requests.RequestException) as exc:
             log.warning('Caption scan submission failed for %s: %s', target, exc)
-            retry_caption_scan(db, rowid, charged_attempt=attempts + 1)
+            retry_task(db, rowid, charged_attempt=attempts + 1)
             return
         if not jobid:
-            retry_caption_scan(db, rowid, charged_attempt=attempts + 1)
+            retry_task(db, rowid, charged_attempt=attempts + 1)
             return
     elif kind == 'generate':
         jobid = gql(GENERATE, {'input': {'sceneIDs': [target], 'phashes': True}})['metadataGenerate']
@@ -690,8 +721,7 @@ def advance(db):
     else:
         raise RuntimeError(f'Unexpected task kind: {kind}')
     if not jobid:
-        update_task(db, rowid, 'unknown')
-        log.error('No job ID for %s:%s; manual review required', kind, target)
+        recover_task(db, rowid, kind, target, charged_attempt=attempts + 1)
         return
     update_task(db, rowid, 'running', str(jobid), attempts + 1)
     log.info('Submitted %s job %s for %s', kind, jobid, target)
@@ -723,6 +753,7 @@ def main():
     if SUBTITLES_ENABLED:
         log.info('Subtitle discovery enabled (backfill=%s)', 'ON' if SUBTITLE_BACKFILL else 'OFF')
     legacy_cleanup_tasks(db)
+    release_lost_tasks(db)
     reconcile(db)
     reports = None
     folders = None
@@ -798,8 +829,7 @@ def main():
                     reconcile(db)
                     schedule_rescan(db)
                     schedule_maintenance(db)
-                    for sid, path in db.execute("SELECT id,path FROM scenes WHERE status='pending'").fetchall():
-                        queue(db, 'identify' if has_phash(sid) else 'generate', sid)
+                    queue_new_scenes(db)
                     if SUBTITLES_ENABLED and APPLY:
                         try:
                             queue_caption_scans(db)

@@ -353,9 +353,12 @@ To make a caption again, use `requeue` with `--file-id`. A video under the cutof
   configured modes, watched roots, and job status.
 - If cleanup is held, verify the media sentinel and watched directories
   inside the sidecar.
-- Inspect the Stash task and logs before requeuing an `unknown` job. Stash
-  database backups run synchronously. An `attempted` scene records that
-  Identify finished and may still need a match.
+- If Stash restarts during a scan, cleanup, or identification, the sidecar
+  submits the job again, up to four times in all. Interrupted scheduled
+  maintenance waits for its next scheduled time.
+- Stash database backups run synchronously. An `attempted` scene normally
+  means Identify finished, and the scene may still need a match. It can also
+  mean Stash lost the job four times. Check the sidecar log for `giving up`.
 
 ## Report empty directories and leftovers
 
