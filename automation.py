@@ -30,7 +30,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.12'
+VERSION = '4.13'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',

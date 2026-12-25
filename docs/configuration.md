@@ -19,14 +19,15 @@ network.
 
 ## Status API
 
-Set `AUTOMATION_API_PORT`, for example to `9998`, to let the [Stash plugin](plugin.md)
-read the sidecar's status, change the subtitle queue, and review folders with leftover
+Only the optional [Stash plugin](plugin.md) needs this. Set `AUTOMATION_API_PORT`, for
+example to `9998`, to let it read the sidecar's status, change the subtitle queue, and review folders with leftover
 files. The example turns it on. Without the setting it is off. The API requires the Stash API key in the `ApiKey` header.
 In dry-run mode it only reads. Keep the port on the Docker network that the sidecar
 shares with Stash, and do not publish it on the host.
 
 `AUTOMATION_LEFTOVER_DELETE_ROOTS` lists the watched directories, separated by colons,
-where the plugin may [delete leftover files](plugin.md). It is empty by default, so
+where you may delete leftover files with the [plugin](plugin.md) or a
+[command](operations.md#review-folders-with-leftover-files). It is empty by default, so
 nothing can be deleted.
 
 ## Storage and credentials

@@ -2,10 +2,10 @@
 
 A Docker container that runs next to [Stash](https://stashapp.cc/) and does the
 routine library work for you. It notices new videos, has Stash scan and identify
-them, and can add English subtitles. An optional plugin shows what it is doing
-inside Stash.
+them, and can add English subtitles. It works on its own. An optional plugin adds
+status and buttons inside Stash.
 
-![The plugin's panel in Stash's top bar, showing the video being subtitled and what is waiting](docs/images/panel.png)
+![The optional plugin's panel in Stash's top bar, showing the video being subtitled and what is waiting](docs/images/panel.png)
 
 - **Scans new files soon after they arrive.** It watches your folders, waits until a
   download has settled, and scans only the folder that changed.
@@ -73,7 +73,12 @@ Stash v0.32.1. The image runs on x86_64 and ARM64.
 6. Add `AUTOMATION_APPLY=1` to `.env` and run `docker compose up -d` again. New files
    are now scanned and identified.
 
-## Add the plugin
+That is all it needs to run. You can check on it and manage it with
+[commands](docs/operations.md#manage-it-without-the-plugin), or add the plugin.
+
+## Add the plugin (optional)
+
+The plugin puts the same controls inside Stash.
 
 1. In Stash, open **Settings > Plugins** and select **Add source** under **Available
    Plugins**. Enter these values and select **Confirm**.
@@ -111,8 +116,10 @@ docker compose pull
 docker compose up -d
 ```
 
-Then select **Check for updates** and **Update** in **Settings > Plugins** in Stash. To
-stay on one version, set `SIDECAR_VERSION` in `.env` to a version from the
+If you use the plugin, also select **Check for updates** and **Update** in
+**Settings > Plugins** in Stash.
+
+To stay on one version, set `SIDECAR_VERSION` in `.env` to a version from the
 [releases page](https://github.com/M4zeRain/stash-automation-sidecar/releases), without
 the `v`.
 
@@ -122,7 +129,7 @@ the `v`.
 | --- | --- |
 | [Configuration](docs/configuration.md) | Settings, several media folders, and media safety |
 | [Subtitles](docs/subtitles.md) | Setup, older videos, embedded subtitles, and cleanup |
-| [Stash plugin](docs/plugin.md) | The queue, scene subtitles, and leftover files |
+| [Stash plugin](docs/plugin.md) | The optional buttons for the queue, scene subtitles, and leftover files |
 | [Operations](docs/operations.md) | Schedules, troubleshooting, and maintenance commands |
 
 ## How it compares
@@ -150,8 +157,9 @@ the `v`.
 
 - **It needs Docker on Linux.** That is convenient if Stash already runs in Docker, and
   extra work if it does not.
-- **There are two parts.** You set up a container and then the plugin. Watchtower needs
-  only a plugin.
+- **Setup happens outside Stash.** The sidecar is a container, and buttons inside Stash
+  need the optional plugin as well. Watchtower is a single plugin that you install in
+  Stash.
 - **It does not rename or file videos.** Choose Watchtower if you want that, or if you want to
   manage your library from within Stash. See its
   [forum thread](https://discourse.stashapp.cc/t/watchtower/16357).

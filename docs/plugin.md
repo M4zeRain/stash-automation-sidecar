@@ -1,7 +1,9 @@
 # Stash plugin
 
 The optional plugin shows the sidecar's status inside Stash and manages the
-subtitle queue, generated subtitles, and folders with leftover files. The sidecar works the same without it.
+subtitle queue, generated subtitles, and folders with leftover files. The sidecar works
+the same without it, and has [commands](operations.md#manage-it-without-the-plugin) for
+the same tasks.
 
 - **Top bar icon:** opens a panel with the current state. A dot means that the
   sidecar cannot be reached, reports a problem, or has failed subtitle jobs.
