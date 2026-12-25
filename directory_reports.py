@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 import threading
 import time
 
@@ -265,8 +266,12 @@ def review_folders(db, args):
         return review.page(db, view, limit=-1, offset=0, now=now)['folders']
 
     if args.leftovers or args.kept:
-        for record in folders('review' if args.leftovers else 'kept'):
+        records = folders('review' if args.leftovers else 'kept')
+        for record in records:
             print(json.dumps(record))
+        if not records:
+            # Standard output stays empty for scripts that read the JSON lines.
+            print('No folders with leftover files.' if args.leftovers else 'No kept folders.', file=sys.stderr)
         return
     path = str(Path(args.keep or args.show_again or args.delete))
     if args.show_again:
