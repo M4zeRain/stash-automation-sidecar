@@ -1,4 +1,4 @@
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -347,6 +347,15 @@ class FolderCommandTests(FolderFixture):
         for number in range(60):
             self.leftovers(f'more-{number}', ('a.txt',))
         self.assertEqual(len(self.run_command('--leftovers')), 61)
+
+    def test_an_empty_list_says_so_without_changing_the_output(self):
+        for args, message in ((['--kept'], 'No kept folders.'), (['--leftovers'], 'No folders with leftover files.')):
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                self.assertEqual(self.run_command(*args), [])
+            self.assertEqual(errors.getvalue().strip(), message)
+            if args == ['--kept']:
+                self.run_command('--keep', self.folder)
 
     def test_delete_previews_until_it_is_confirmed(self):
         before = list(self.db.iterdump())
