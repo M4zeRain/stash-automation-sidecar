@@ -1,6 +1,6 @@
 name: Stash Automation
 description: Shows the subtitle queue and status of the Stash Automation sidecar, and manages the queue, subtitles, and leftover files.
-version: 4.11.2
+version: 4.11.3
 url: https://github.com/M4zeRain/stash-automation-sidecar
 exec:
   - python3

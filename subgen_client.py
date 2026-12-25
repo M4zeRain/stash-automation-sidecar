@@ -8,6 +8,7 @@ import subprocess
 from uuid import uuid4
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 
 log = logging.getLogger(__name__)
@@ -23,7 +24,11 @@ class SubgenError(RuntimeError):
 
 
 class SubgenTimeout(SubgenError):
-    pass
+    """The request was interrupted, so Subgen may still be working on it."""
+
+
+class SubgenUnreachable(SubgenTimeout):
+    """No connection was made, so Subgen never received the request."""
 
 
 class SubtitleSkipped(SubgenError):
@@ -86,6 +91,12 @@ class Upload:
         yield self.suffix
 
 
+def never_connected(error):
+    """Requests reports a refused connection or an unknown host the same way as one that broke off later."""
+    reason = getattr(error.args[0], 'reason', None) if error.args else None
+    return isinstance(error, requests.ConnectTimeout) or isinstance(reason, NewConnectionError)
+
+
 class Subgen:
     def __init__(self, http, url, asr_timeout):
         self.http = http
@@ -108,6 +119,8 @@ class Subgen:
                             raise SubgenError('Subgen response exceeded the size limit')
                     return response.headers.get('Content-Type', ''), bytes(body)
         except (requests.Timeout, requests.ConnectionError) as exc:
+            if never_connected(exc):
+                raise SubgenUnreachable('Subgen cannot be reached') from exc
             raise SubgenTimeout(f'Subgen {endpoint} connection interrupted') from exc
 
     def detect(self, sample):
