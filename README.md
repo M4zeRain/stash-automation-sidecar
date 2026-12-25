@@ -166,8 +166,8 @@ the `v`.
   [forum thread](https://discourse.stashapp.cc/t/watchtower/16357).
 
 This project began as a replacement for FileMonitor, which was complicated to set up
-and use alongside Stash in Docker. It is also built this way because a large part of
-my library is torrents, with files that I don't want to modify, for seeding.
+and use alongside Stash in Docker. A large part of my library is also torrents that I
+keep seeding, so the sidecar never renames or changes the video files.
 
 ## Development
 
