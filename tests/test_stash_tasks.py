@@ -141,6 +141,47 @@ class StashTaskTests(unittest.TestCase):
         self.assertEqual(self.stash.sent.count('metadataIdentify'), 4)
         self.assertEqual((self.scene_status('1'), self.scene_status('2')), ('phash_missing', 'attempted'))
 
+    def end_jobs(self, status):
+        self.stash.jobs = dict.fromkeys(self.stash.jobs, status)
+
+    def test_cancelled_scene_job_is_not_submitted_again(self):
+        self.scene('1')
+        self.scene('2', phash=True)
+        for _ in range(12):
+            self.cycle()
+            self.end_jobs('CANCELLED')
+        self.assertEqual(sorted(self.stash.sent), ['metadataGenerate', 'metadataIdentify'])
+        self.assertEqual((self.scene_status('1'), self.scene_status('2')), ('phash_missing', 'attempted'))
+        self.assertEqual((self.status('generate', '1'), self.status('identify', '2')), ('cancelled', 'cancelled'))
+
+    def test_failing_scene_job_stops_after_four_submissions(self):
+        self.scene('1')
+        self.scene('2', phash=True)
+        for _ in range(20):
+            self.cycle()
+            self.end_jobs('FAILED')
+        self.assertEqual(self.stash.sent.count('metadataGenerate'), 4)
+        self.assertEqual(self.stash.sent.count('metadataIdentify'), 4)
+        self.assertEqual((self.scene_status('1'), self.scene_status('2')), ('phash_missing', 'attempted'))
+
+    def test_scene_job_that_fails_once_still_completes(self):
+        self.scene('1', phash=True)
+        self.cycle()
+        self.end_jobs('FAILED')
+        self.cycle(2)
+        self.assertEqual(self.stash.sent, ['metadataIdentify'] * 2)
+        self.assertEqual(self.status('identify', '1'), 'finished')
+
+    def test_cancelled_scan_runs_again_after_the_next_change(self):
+        automation.queue(self.db, 'scan', str(self.root))
+        self.cycle()
+        self.end_jobs('CANCELLED')
+        self.cycle(3)
+        self.assertEqual(self.stash.sent, ['metadataScan'])
+        automation.queue(self.db, 'scan', str(self.root))
+        self.cycle(2)
+        self.assertEqual(self.stash.sent, ['metadataScan'] * 2)
+
     def test_lost_maintenance_waits_for_its_next_turn(self):
         automation.queue(self.db, 'optimize', 'database')
         self.cycle()

@@ -356,9 +356,13 @@ To make a caption again, use `requeue` with `--file-id`. A video under the cutof
 - If Stash restarts during a scan, cleanup, or identification, the sidecar
   submits the job again, up to four times in all. Interrupted scheduled
   maintenance waits for its next scheduled time.
+- If you cancel an identify or generate job for a new scene in Stash, the
+  sidecar does not submit it again. If the job fails, the sidecar tries four
+  times in all. Identify the scene in Stash yourself if you still want a match.
 - Stash database backups run synchronously. An `attempted` scene normally
   means Identify finished, and the scene may still need a match. It can also
-  mean Stash lost the job four times. Check the sidecar log for `giving up`.
+  mean the job was cancelled or given up. Check the sidecar log for
+  `cancelled in Stash` or `giving up`.
 
 ## Report empty directories and leftovers
 
