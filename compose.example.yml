@@ -1,6 +1,6 @@
 services:
   stash-automation:
-    build: .
+    image: ghcr.io/m4zerain/stash-automation-sidecar:${SIDECAR_VERSION:-latest}
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -9,11 +9,14 @@ services:
       STASH_URL: "${STASH_URL:-http://stash:9999/graphql}"
       AUTOMATION_MEDIA_ROOTS: "${MEDIA_CONTAINER_PATH:-/media/library}"
       AUTOMATION_APPLY: "${AUTOMATION_APPLY:-0}"
+      # Lets the Stash plugin reach the sidecar. Do not publish this port on the host.
+      AUTOMATION_API_PORT: "9998"
     volumes:
       - state:/config
       - type: bind
         source: "${MEDIA_DIRECTORY:?Set MEDIA_DIRECTORY to the host media directory}"
         target: "${MEDIA_CONTAINER_PATH:-/media/library}"
+        # Subtitles and folder cleanup need write access. See docs/subtitles.md first.
         read_only: true
         bind:
           create_host_path: false

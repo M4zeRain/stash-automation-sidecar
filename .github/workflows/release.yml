@@ -1,0 +1,103 @@
+name: Publish release
+
+# Tag a version after it has been verified. This publishes the image, the plugin, and the release page.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to publish again, such as v4.12.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  IMAGE: ghcr.io/m4zerain/stash-automation-sidecar
+
+jobs:
+  image:
+    name: Build and push image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Check that the tag matches the version
+        run: grep -Fqx "version: ${TAG#v}" plugin/stash-automation/stash-automation.yml
+
+      - name: Build and test
+        run: |
+          umask 077
+          source_dir=$(mktemp -d)
+          bash scripts/package-release-source.sh HEAD "$source_dir/bundle"
+          bash "$source_dir/bundle/build-image.sh" "$IMAGE:${TAG#v}-${{ matrix.arch }}"
+          bash scripts/test-image.sh "$IMAGE:${TAG#v}-${{ matrix.arch }}"
+
+      - name: Push
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${TAG#v}-${{ matrix.arch }}"
+
+  release:
+    name: Publish image tags, plugin, and release page
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Combine both platforms under one tag
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          version=${TAG#v}
+          docker buildx imagetools create --tag "$IMAGE:$version" --tag "$IMAGE:latest" \
+            "$IMAGE:$version-amd64" "$IMAGE:$version-arm64"
+          docker buildx imagetools inspect "$IMAGE:$version"
+
+      - name: Publish the release page and the plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir release
+          python3 scripts/package-plugin.py release "$(git log -1 --format=%ct)"
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
+              --notes "Image: \`$IMAGE:${TAG#v}\`. See the [README](https://github.com/$GITHUB_REPOSITORY#readme) to install or update."
+          fi
+          # Stash reads index.yml first, so the archive that it names must already be there.
+          gh release upload "$TAG" release/stash-automation.zip --clobber
+          gh release upload "$TAG" release/index.yml --clobber

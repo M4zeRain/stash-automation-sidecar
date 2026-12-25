@@ -30,7 +30,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.11.3'
+VERSION = '4.12'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -98,13 +98,16 @@ MEDIA_SENTINEL = Path(os.getenv('AUTOMATION_MEDIA_SENTINEL', str(ROOTS[0] / '.st
 LOCAL_TZ = ZoneInfo(os.getenv('AUTOMATION_TZ', 'UTC'))
 MAINTENANCE_SCHEDULE = parse_maintenance_schedule(os.getenv('AUTOMATION_MAINTENANCE_SCHEDULE', '[]')) if MAINTENANCE else ()
 DB_PATH = Path('/config/state.db')
+KEY_PATH = Path('/run/secrets/stash_api_key')
 EXTENSIONS = subtitle_files.VIDEO_EXTENSIONS | {'.mp3', '.jpg', '.jpeg', '.png', '.webp'}
 POLL = 15
 STABLE = 120
 RECONCILE = 60
+STARTUP_RETRY = 15
 FULL_SCAN_INTERVAL = int(os.getenv('AUTOMATION_RESCAN_SECONDS', '21600'))
 CLEAN_DELAY = 300
 log = logging.getLogger('stash-automation')
+identify_warned = False
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 stop = threading.Event()
 changes = {}
@@ -128,6 +131,7 @@ CLEAN_METADATA = '''mutation($input:CleanMetadataInput!) { metadataClean(input:$
 CLEAN_GENERATED = '''mutation($input:CleanGeneratedInput!) { metadataCleanGenerated(input:$input) }'''
 OPTIMIZE = '''mutation { optimiseDatabase }'''
 BACKUP = '''mutation($input:BackupDatabaseInput!) { backupDatabase(input:$input) }'''
+LIBRARY_PATHS = '''query { configuration { general { stashes { path } } } }'''
 SCAN_CONFIG = '''query { configuration { defaults { scan { rescan scanGenerateCovers scanGeneratePreviews scanGenerateImagePreviews scanGenerateSprites scanGeneratePhashes scanGenerateImagePhashes scanGenerateThumbnails scanGenerateClipPreviews } } } }'''
 CAPTION_SCAN_OPTIONS = {
     'rescan': False,
@@ -142,16 +146,37 @@ CAPTION_SCAN_OPTIONS = {
 }
 
 
+class NotGraphQL(RuntimeError):
+    pass
+
+
+def explain(error):
+    """Describe a common setup or connection problem, or return None for anything unexpected."""
+    if isinstance(error, OSError) and error.filename == str(KEY_PATH):
+        return f'Cannot read the Stash API key from {KEY_PATH}. Check the secret in your Compose file'
+    status = error.response.status_code if isinstance(error, requests.HTTPError) else None
+    if status in (401, 403):
+        return 'Stash rejected the API key. Copy it again from Settings > Security in Stash'
+    if status == 404 or isinstance(error, NotGraphQL):
+        return f'{URL} is not the Stash GraphQL API. STASH_URL must end in /graphql'
+    if status is not None:
+        return f'Stash answered with HTTP {status}'
+    if isinstance(error, (requests.ConnectionError, requests.Timeout)):
+        return (f'Cannot reach Stash at {URL}. Check that Stash is running, that STASH_URL is right, '
+                'and that both containers share a Docker network')
+    return None
+
+
 def gql(query, variables=None):
     if heartbeat is not None:
         heartbeat.record()
-    key = Path('/run/secrets/stash_api_key').read_text().strip()
+    key = KEY_PATH.read_text().strip()
     r = requests.post(URL, json={'query': query, 'variables': variables or {}}, headers={'ApiKey': key}, timeout=(300 if 'backupDatabase' in query else 45))
     try:
         data = r.json()
     except ValueError:
         r.raise_for_status()
-        raise RuntimeError('Stash returned a non-JSON response')
+        raise NotGraphQL('Stash returned a non-JSON response')
     # GraphQL validation errors often produce HTTP 400 with useful details.
     if data.get('errors'):
         raise RuntimeError('Stash GraphQL error: ' + str(data['errors']))
@@ -248,7 +273,9 @@ def reconcile(db):
     if subtitle_discovery:
         try:
             scenes = list(all_scenes(SCENES_WITH_SUBTITLE_FILES))
-        except Exception:
+        except Exception as error:
+            if explain(error):
+                raise
             log.exception('Could not fetch subtitle file details; using normal scene reconciliation')
             scenes = list(all_scenes())
             subtitle_discovery = False
@@ -575,7 +602,21 @@ def queue_new_scenes(db):
             queue(db, 'identify' if phash else 'generate', scene_id)
 
 
-def next_task(db):
+def identify_settings():
+    """The Identify defaults saved in Stash, or None. Stash has none until someone saves them."""
+    global identify_warned
+    settings = gql(IDENTIFY_CONFIG)['configuration']['defaults']['identify']
+    if settings and settings.get('sources'):
+        identify_warned = False
+        return settings
+    if not identify_warned:
+        identify_warned = True
+        log.warning('Stash has no default Identify sources, so new scenes wait to be identified. In Stash, turn on '
+                    'Advanced mode in Settings, open Tasks > Identify, choose the sources, and select Set as default')
+    return None
+
+
+def next_task(db, *, identify=True):
     """The first pending task that can start now. One that has to wait must not hold up the others."""
     rows = db.execute('''
         SELECT id,kind,target,attempts,updated_at FROM tasks WHERE status='pending'
@@ -585,6 +626,8 @@ def next_task(db):
     ''', (SUBTITLES_ENABLED and APPLY, time.time())).fetchall()
     for row in rows:
         _, kind, target, _, updated = row
+        if kind == 'identify' and not identify:
+            continue
         if kind in ('generate', 'identify'):
             scene = db.execute('SELECT path FROM scenes WHERE id=?', (target,)).fetchone()
             if not scene or not file_stable(scene[0]):
@@ -636,6 +679,11 @@ def advance(db):
     if active or db.execute("SELECT 1 FROM tasks WHERE status='running'").fetchone():
         return
     row = next_task(db)
+    settings = None
+    if row is not None and row[1] == 'identify':
+        settings = identify_settings()
+        if settings is None:
+            row = next_task(db, identify=False)
     if row is None:
         return
     rowid, kind, target, attempts, _ = row
@@ -705,10 +753,7 @@ def advance(db):
     elif kind == 'generate':
         jobid = gql(GENERATE, {'input': {'sceneIDs': [target], 'phashes': True}})['metadataGenerate']
     elif kind == 'identify':
-        config = gql(IDENTIFY_CONFIG)['configuration']['defaults']['identify']
-        if not config or not config.get('sources'):
-            raise RuntimeError('Saved Identify configuration missing; task retained')
-        jobid = gql(IDENTIFY, {'input': {'sceneIDs': [target], 'sources': config['sources'], 'options': config['options']}})['metadataIdentify']
+        jobid = gql(IDENTIFY, {'input': {'sceneIDs': [target], 'sources': settings['sources'], 'options': settings['options']}})['metadataIdentify']
     elif kind == 'clean':
         jobid = gql(CLEAN_METADATA, {'input': {
             'paths': [target], 'ignoreZipFileContents': True,
@@ -761,6 +806,36 @@ def schedule_rescan(db):
     log.info('Scheduled periodic root reconciliation scans')
 
 
+def wait_for_stash(db):
+    """Read the library for the first time. Return False if the sidecar is stopped before Stash answers."""
+    while not stop.is_set():
+        try:
+            reconcile(db)
+            return True
+        except Exception as error:
+            problem = explain(error)
+            if problem is None:
+                raise
+            log.error('%s. Trying again in %d seconds', problem, STARTUP_RETRY)
+        stop.wait(STARTUP_RETRY)
+    return False
+
+
+def check_library_paths():
+    """Scans do nothing if the sidecar and Stash see the media at different paths."""
+    try:
+        library = [Path(entry['path'])
+                   for entry in gql(LIBRARY_PATHS)['configuration']['general']['stashes']]
+    except Exception:
+        log.warning('Could not compare the watched directories with the Stash library', exc_info=True)
+        return
+    for root in ROOTS:
+        if not any(root.is_relative_to(path) or path.is_relative_to(root) for path in library):
+            log.warning('%s is not in the Stash library, so Stash will not scan it. Stash uses: %s. '
+                        'Mount the media at the same path in both containers',
+                        root, ', '.join(map(str, library)) or 'no folders')
+
+
 def main():
     global heartbeat
     healthcheck.clear_heartbeat()
@@ -774,7 +849,10 @@ def main():
         log.info('Subtitle discovery enabled (backfill=%s)', 'ON' if SUBTITLE_BACKFILL else 'OFF')
     legacy_cleanup_tasks(db)
     release_lost_tasks(db)
-    reconcile(db)
+    if not wait_for_stash(db):
+        db.close()
+        return
+    check_library_paths()
     reports = None
     folders = None
     empty_directory_grace = None
@@ -856,8 +934,12 @@ def main():
                         except sqlite3.Error:
                             log.exception('Could not queue caption scans; other Stash jobs can still proceed')
                     advance(db)
-                except Exception:
-                    log.exception('Reconciliation/processing failed; will retry')
+                except Exception as error:
+                    problem = explain(error)
+                    if problem:
+                        log.error('%s. Trying again in %d seconds', problem, RECONCILE)
+                    else:
+                        log.exception('Reconciliation/processing failed; will retry')
                 last = time.monotonic()
     finally:
         heartbeat = None

@@ -57,15 +57,16 @@ class Admission:
                 pass
         try:
             available = re.search(r'^MemAvailable:\s+(\d+)\s+kB\s*$', self.meminfo.read_text(), re.M)
-            pressure = re.search(r'^full\s+.*\bavg60=(\d+(?:\.\d+)?)\b', self.pressure.read_text(), re.M)
+            pressure = self.pressure and re.search(
+                r'^full\s+.*\bavg60=(\d+(?:\.\d+)?)\b', self.pressure.read_text(), re.M)
         except (OSError, UnicodeError):
             return 'host memory metrics unavailable'
-        if not available or not pressure:
+        if not available or (self.pressure and not pressure):
             return 'host memory metrics unavailable'
         required = self.loaded_gib if loaded else self.sleeping_gib
         if int(available[1]) < required * 1024 * 1024:
             return f'available host memory below {required:g} GiB'
-        if float(pressure[1]) > self.full_avg60:
+        if pressure and float(pressure[1]) > self.full_avg60:
             return f'memory PSI full avg60 above {self.full_avg60:g}%'
         return None
 

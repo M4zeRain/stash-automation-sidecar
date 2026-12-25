@@ -174,6 +174,19 @@ class WorkerTests(unittest.TestCase):
             with self.assertLogs('stash-automation.subtitles', 'WARNING'):
                 self.assertEqual(subtitle_worker.with_detector(config).min_speech_seconds, 0)
 
+    def test_kernel_without_memory_pressure_still_checks_available_memory(self):
+        with TemporaryDirectory() as temp:
+            meminfo, pressure = Path(temp) / 'meminfo', Path(temp) / 'pressure'
+            meminfo.write_text(f'MemAvailable: {8 * 1024 * 1024} kB\n')
+            pressure.write_text('full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n')
+            config = replace(self.config, meminfo=meminfo, pressure=pressure)
+            self.assertEqual(subtitle_worker.with_pressure(config), config)
+            pressure.unlink()
+            with self.assertLogs('stash-automation.subtitles', 'WARNING'):
+                config = subtitle_worker.with_pressure(config)
+            self.assertIsNone(subgen_client.Admission(None, meminfo, config.pressure, '', 8, 8, 2).deferred())
+            self.assertIn('9 GiB', subgen_client.Admission(None, meminfo, config.pressure, '', 9, 8, 2).deferred())
+
     def test_worker_extracts_audio_and_publishes_without_altering_video(self):
         self.synthetic_video()
         before = sha256(self.video.read_bytes()).digest()

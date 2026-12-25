@@ -1,5 +1,21 @@
 # Operations
 
+## First start
+
+If the sidecar cannot use Stash, it says why in its log and tries again every 15 seconds.
+Read the log with `docker compose logs --tail 20 stash-automation`.
+
+| Message | What to do |
+| --- | --- |
+| `Cannot read the Stash API key` | Check that `secrets/stash_api_key` exists next to `compose.yml`. |
+| `Stash rejected the API key` | Copy the key again from **Settings > Security** in Stash. |
+| `Cannot reach Stash` | Check `STASH_URL` and `STASH_NETWORK` in `.env`. Use Stash's container name, not `localhost`. |
+| `is not the Stash GraphQL API` | End `STASH_URL` with `/graphql`. |
+| `is not in the Stash library` | Set `MEDIA_CONTAINER_PATH` to the path that Stash uses inside its container. The message lists the paths in Stash's library. |
+| `Stash has no default Identify sources` | In Stash, turn on **Advanced mode** in **Settings**, open **Tasks > Identify…**, choose your sources, and select **Set as default**. |
+
+Run `docker compose up -d` after you change `.env`.
+
 ## Maintenance schedule
 
 Set `AUTOMATION_MAINTENANCE=1` to enable scheduled work in apply mode. Set
@@ -44,6 +60,14 @@ revision embedded in the archive and in the built image label, and
 writes the image ID to `IMAGE_ID`. Pass an image tag to `build-image.sh`
 if you need a tag other than the default derived from the commit. The
 GitHub container check builds through the same scripts.
+
+## Publish a version
+
+Set the same version in `automation.py` and in the plugin's manifest, and merge it.
+Once that revision has been verified, push a tag such as `v4.12.0`. The **Publish release** workflow
+then builds and tests the image for x86_64 and ARM64, pushes it to the GitHub container
+registry, and creates a release with the plugin and its `index.yml`. If a run fails, start
+it again from the Actions page with the same tag.
 
 ## Roll out a reviewed revision
 
