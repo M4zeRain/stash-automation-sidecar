@@ -58,7 +58,7 @@ class Config:
     url: str
     llama_props: str
     meminfo: Path
-    pressure: Path
+    pressure: Path | None
     sleeping_gib: float
     loaded_gib: float
     full_avg60: float
@@ -98,6 +98,16 @@ def with_detector(config):
         except RuntimeError as exc:
             log.warning('Videos will not be checked for speech: %s', exc)
             return replace(config, min_speech_seconds=0)
+    return config
+
+
+def with_pressure(config):
+    """Rely on available memory alone when the kernel does not report memory pressure."""
+    try:
+        config.pressure.read_text()
+    except OSError as exc:
+        log.warning('Memory pressure will not be checked before transcription: %s', exc)
+        return replace(config, pressure=None)
     return config
 
 
@@ -455,7 +465,7 @@ class Worker:
 def run(db_path, media, config, stop, *, stable_seconds, cleanup_grace, on_caption_removed=None, moves=None):
     with (subtitle_queue.worker_slot(db_path) as owner,
           closing(sqlite3.connect(db_path, timeout=30)) as db, requests.Session() as http):
-        config = with_detector(config)
+        config = with_pressure(with_detector(config))
         log.info('Generated subtitle cleanup mode=%s minimum_speech=%gs', config.cleanup_mode, config.min_speech_seconds)
         if config.cleanup_mode == 'off':
             with db:

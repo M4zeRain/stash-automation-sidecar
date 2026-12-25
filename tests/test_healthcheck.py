@@ -38,6 +38,7 @@ class HealthcheckTests(unittest.TestCase):
         observer = Mock(emitters=[Mock()])
         stop = Mock()
         stop.wait.side_effect = [False, True]
+        stop.is_set.return_value = False
         self.path.write_text('100')  # Simulate a fresh marker left after a restart.
 
         def verify_startup(db):

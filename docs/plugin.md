@@ -22,15 +22,27 @@ You need Stash's official Docker image, or another setup where Stash can run
 
 1. In Stash, open **Settings > Security** and check that an API key exists. The
    sidecar must use the same key.
-2. Set `AUTOMATION_API_PORT: "9998"` in the sidecar's `environment` and recreate
-   its container. Do not publish the port on the host.
-3. Copy the `plugin/stash-automation` folder from this repository or the release
-   bundle into the `plugins` folder next to Stash's `config.yml`.
-4. In Stash, open **Settings > Plugins**, select **Reload plugins**, and reload
-   the page.
+2. Check that the sidecar's `environment` has `AUTOMATION_API_PORT: "9998"`, as in the
+   example Compose file. Do not publish the port on the host.
+3. In Stash, open **Settings > Plugins** and select **Add source** under **Available
+   Plugins**. Enter these values and select **Confirm**.
+
+   | Field | Value |
+   | --- | --- |
+   | **Name** | `Stash Automation` |
+   | **Source URL** | `https://github.com/M4zeRain/stash-automation-sidecar/releases/latest/download/index.yml` |
+   | **Local path** | `stash-automation-source` |
+
+4. Open the new source, select **Stash Automation**, select **Install**, and reload the
+   page.
 
 If the sidecar is not reachable as `stash-automation`, or uses another port, set
 **Sidecar address** in the plugin's settings.
+
+To install without a source, copy the `plugin/stash-automation` folder from this
+repository into the `plugins` folder next to Stash's `config.yml`. Then select **Reload
+plugins** and reload the page. If you switch to the source later, delete that copy first,
+because Stash would otherwise load the plugin twice.
 
 ## Manage the queue
 
@@ -125,9 +137,12 @@ If you rename an older video while [backfill](subtitles.md) is off, it can becom
 
 ## Update or remove
 
-Update the sidecar and the plugin together. Replace the plugin folder, select
-**Reload plugins**, and reload the page. To remove the plugin, delete its folder,
-select **Reload plugins**, and remove `AUTOMATION_API_PORT` from the sidecar.
+Update the sidecar and the plugin together. In **Settings > Plugins**, select **Check
+for updates**, select **Update**, and reload the page. To remove the plugin, select
+**Uninstall** there and remove `AUTOMATION_API_PORT` from the sidecar.
+
+If you copied the plugin yourself, replace or delete its folder instead, then select
+**Reload plugins**.
 
 ## Access
 

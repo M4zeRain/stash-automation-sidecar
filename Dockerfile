@@ -3,6 +3,10 @@ FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+LABEL org.opencontainers.image.source="https://github.com/M4zeRain/stash-automation-sidecar" \
+      org.opencontainers.image.description="Watches media folders for Stash, queues scans, and generates subtitles" \
+      org.opencontainers.image.licenses="0BSD"
+
 WORKDIR /app
 
 RUN set -eu; \

@@ -1,57 +1,129 @@
 # Stash Automation Sidecar
 
-A Docker sidecar for [Stash](https://stashapp.cc/) that watches media folders,
-queues scans and scene identification, and can schedule library maintenance.
-Optional [Subgen](docs/subtitles.md) integration generates English SRTs from
-English or foreign-language speech. The sidecar has been verified with Stash
-v0.32.0.
+A Docker container that runs next to [Stash](https://stashapp.cc/) and does the
+routine library work for you. It notices new videos, has Stash scan and identify
+them, and can add English subtitles. An optional plugin shows what it is doing
+inside Stash.
 
-## Quick start
+![The plugin's panel in Stash's top bar, showing the video being subtitled and what is waiting](docs/images/panel.png)
 
-You need Docker Compose on Linux and a running Stash instance with an API key.
-The sidecar and Stash must see the same media at the same container paths.
+- **Scans new files soon after they arrive.** It watches your folders, waits until a
+  download has settled, and scans only the folder that changed.
+- **Identifies new scenes.** It generates the perceptual hash first, then runs
+  Identify with the defaults you saved in Stash.
+- **Adds English subtitles.** With [Subgen](https://github.com/McCloudS/subgen), it
+  transcribes English and translates other languages. It skips videos that already have
+  subtitles or contain hardly any speech, and renames its subtitles with the video.
+- **Runs maintenance on a schedule.** Choose backups, full scans, generating, and cleanup.
+- **Helps you tidy up.** It lists folders where only leftover files remain after a
+  video is gone, and can delete them if you allow it.
 
-1. Copy the example and create a private directory for the API key.
+It starts in dry-run mode, where it only reads from Stash. Subtitles, maintenance, and
+anything that deletes are off until you turn them on.
+
+## Install
+
+You need Docker Compose on Linux, and Stash running in Docker. It has been tested with
+Stash v0.32.1. The image runs on x86_64 and ARM64.
+
+1. Create a folder with the example Compose file.
 
    ```sh
-   cp compose.example.yml compose.yml
+   mkdir stash-automation && cd stash-automation
+   curl -fsSLo compose.yml https://raw.githubusercontent.com/M4zeRain/stash-automation-sidecar/main/compose.example.yml
    install -d -m 0700 secrets
-   (umask 077; touch secrets/stash_api_key)
    ```
 
-   Put the Stash API key in `secrets/stash_api_key`.
+2. In Stash, open **Settings > Security** and copy the API key. If there is none, set a
+   username and password, then generate a key. Save it in `secrets/stash_api_key`.
 
-2. Create a local `.env` using your host media directory, Stash container media
-   path, and existing Docker network. Use a Stash hostname the sidecar can
-   resolve on that network.
+3. Create a file named `.env` with your own values.
 
    ```dotenv
+   # Your media folder on the host
    MEDIA_DIRECTORY=/path/to/media
+   # Where that folder appears inside the Stash container
    MEDIA_CONTAINER_PATH=/media/library
+   # The Docker network that Stash uses
    STASH_NETWORK=stash
+   # Stash's container name or service name on that network
    STASH_URL=http://stash:9999/graphql
    ```
 
-3. Validate the example, then build and start the sidecar.
+   If Stash's container is named `stash`, this shows its networks and folders:
 
    ```sh
-   docker compose config --quiet
-   docker compose up -d --build
-   docker compose ps
-   docker compose logs --tail 50 stash-automation
+   docker inspect stash --format '{{json .NetworkSettings.Networks}} {{json .Mounts}}'
    ```
 
-The example starts in dry-run mode with a read-only media bind. It reads Stash
-and keeps its SQLite state in a Docker volume. After verifying the watcher,
-set `AUTOMATION_APPLY=1` in `.env` and run `docker compose up -d` to enable the
-scan and identification queue. Maintenance and subtitles are opt-in.
+4. Start it and read the log.
+
+   ```sh
+   docker compose up -d
+   docker compose logs -f
+   ```
+
+   `Baseline complete` with the number of scenes in your library means that it works. If
+   something is wrong, the log says [what to check](docs/operations.md#first-start).
+
+5. In Stash, turn on **Advanced mode** in **Settings**, open **Tasks > Identify…**,
+   choose your sources, and select **Set as default**. New scenes wait to be identified
+   until you do.
+
+6. Add `AUTOMATION_APPLY=1` to `.env` and run `docker compose up -d` again. New files
+   are now scanned and identified.
+
+## Add the plugin
+
+1. In Stash, open **Settings > Plugins** and select **Add source** under **Available
+   Plugins**. Enter these values and select **Confirm**.
+
+   | Field | Value |
+   | --- | --- |
+   | **Name** | `Stash Automation` |
+   | **Source URL** | `https://github.com/M4zeRain/stash-automation-sidecar/releases/latest/download/index.yml` |
+   | **Local path** | `stash-automation-source` |
+
+2. Open the new source, select **Stash Automation**, and select **Install**.
+3. Reload the page. A subtitle icon appears in the top bar.
+
+You can see the subtitles of each scene and remove, restore, or regenerate them.
+
+![A scene's File Info tab with its subtitle and the Remove and Regenerate buttons](docs/images/scene.png)
+
+You can also pause the subtitle queue, retry failed videos, and review leftover files.
+
+![The subtitle queue, with one video in progress and others waiting](docs/images/queue.png)
+
+![A folder where only leftover files remain, with the Keep and Delete buttons](docs/images/folders.png)
+
+See the [plugin guide](docs/plugin.md) for each button and for who can use them.
+
+## Add subtitles
+
+Subtitles need a running Subgen container and write access to your media folder. Follow
+the [subtitle setup](docs/subtitles.md#setup).
+
+## Update
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+Then select **Check for updates** and **Update** in **Settings > Plugins** in Stash. To
+stay on one version, set `SIDECAR_VERSION` in `.env` to a version from the
+[releases page](https://github.com/M4zeRain/stash-automation-sidecar/releases), without
+the `v`.
 
 ## Documentation
 
-- [Configuration and media safety](docs/configuration.md)
-- [Subtitle setup, backfill, and cleanup](docs/subtitles.md)
-- [Stash plugin for status, the subtitle queue, scene subtitles, and leftover files](docs/plugin.md)
-- [Maintenance, health checks, and troubleshooting](docs/operations.md)
+| Guide | What it covers |
+| --- | --- |
+| [Configuration](docs/configuration.md) | Settings, several media folders, and media safety |
+| [Subtitles](docs/subtitles.md) | Setup, older videos, embedded subtitles, and cleanup |
+| [Stash plugin](docs/plugin.md) | The queue, scene subtitles, and leftover files |
+| [Operations](docs/operations.md) | Schedules, troubleshooting, and maintenance commands |
 
 ## Alternatives
 
@@ -65,10 +137,13 @@ for setup help and discussion.
 
 ## Development
 
+This project was developed with extensive assistance from AI.
+
 Install the requirements and FFmpeg, then run
 `python -m unittest discover -s tests -v`. GitHub Actions also runs the suite in
-the image with networking disabled. Release changes go through pull request
-review and manual deployment.
+the image with networking disabled. To run your own build, use
+`docker build -t stash-automation-sidecar .` and set that name as the `image` in
+`compose.yml`.
 
 The Dockerfile pins the Python base image by digest and installs Debian
 packages from a dated Debian snapshot. APT verifies the snapshot signatures.

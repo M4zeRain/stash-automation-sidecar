@@ -15,6 +15,7 @@ class FakeStash:
         self.scenes = {}
         self.jobs = {}
         self.sent = []
+        self.identify = {'sources': ['source'], 'options': {}}
 
     def restart(self):
         self.jobs.clear()
@@ -33,7 +34,7 @@ class FakeStash:
         if query == automation.SCAN_CONFIG:
             return {'configuration': {'defaults': {'scan': {}}}}
         if query == automation.IDENTIFY_CONFIG:
-            return {'configuration': {'defaults': {'identify': {'sources': ['source'], 'options': {}}}}}
+            return {'configuration': {'defaults': {'identify': self.identify}}}
         names = {
             automation.SCAN: 'metadataScan', automation.GENERATE: 'metadataGenerate',
             automation.IDENTIFY: 'metadataIdentify', automation.CLEAN_METADATA: 'metadataClean',
@@ -200,6 +201,22 @@ class StashTaskTests(unittest.TestCase):
         automation.release_lost_tasks(self.db)
         self.assertEqual(self.status('scan', str(self.root)), 'pending')
         self.assertEqual(self.status('optimize', 'database'), 'failed')
+
+    def test_scenes_wait_for_identify_settings_without_holding_up_other_work(self):
+        self.scene('1', phash=True)
+        automation.queue(self.db, 'identify', '1')
+        automation.queue(self.db, 'optimize', 'database')
+        for nothing_saved in (None, {'sources': [], 'options': None}):
+            self.stash.identify = nothing_saved
+            with patch.object(automation, 'identify_warned', False):
+                with self.assertLogs('stash-automation', 'WARNING') as logs:
+                    for _ in range(3):
+                        automation.advance(self.db)
+            self.assertEqual(len([line for line in logs.output if 'Identify' in line]), 1)
+        self.assertEqual(self.stash.sent, ['optimiseDatabase'])
+        self.stash.identify = {'sources': ['source'], 'options': {}}
+        automation.advance(self.db)
+        self.assertEqual(self.stash.sent, ['optimiseDatabase', 'metadataIdentify'])
 
 
 if __name__ == '__main__':

@@ -8,18 +8,35 @@ The original video is opened read-only.
 
 ## Setup
 
-1. Provide a running Subgen instance with support for `POST /detect-language`
-   and `POST /asr` with transcription, translation, and SRT output. Connect
-   the sidecar to a Docker network that can resolve and reach Subgen. Keep the
-   Stash network attached as well.
-2. Follow the [media sentinel setup](configuration.md#storage-and-credentials).
-   Allow writes to the watched media directories and
-   check that its filesystem supports hard links. The sidecar also needs
-   writable scratch space in `/tmp` for extracted audio.
-3. Set `AUTOMATION_APPLY=1` and add `AUTOMATION_SUBTITLES: "1"` and
-   `AUTOMATION_SUBGEN_URL` under the service's Compose `environment`. Verify
-   host metrics and test caption discovery and playback in Stash with a new
-   import before opting into backfill or cleanup.
+1. Run [Subgen](https://github.com/McCloudS/subgen) in Docker, on a network that the
+   sidecar also uses. The sidecar sends it audio, so Subgen needs no access to your media.
+2. Create an empty marker file in your media folder on the host. The sidecar writes and
+   removes subtitles only while it can see this file, so an unmounted disk is not mistaken
+   for an empty library.
+
+   ```sh
+   touch /path/to/media/.stash-automation-volume-ok
+   ```
+
+3. In the sidecar's `compose.yml`, change `read_only: true` to `read_only: false` on the
+   media bind. Leave the other `read_only: true`, near the top, as it is. The media
+   filesystem must support hard links.
+4. Add these lines under `environment`.
+
+   ```yaml
+   AUTOMATION_SUBTITLES: "1"
+   AUTOMATION_SUBGEN_URL: http://subgen:9000
+   # Start only when this much memory is free, in GiB
+   AUTOMATION_SUBTITLE_RAM_SLEEPING_GIB: "4"
+   ```
+
+   Set the memory limit a little above what your Whisper model needs. The default of
+   15 GiB leaves room for a language model on the same host. With less free memory than
+   the limit, videos wait in the queue. If Subgen uses a graphics card, a low limit is
+   enough.
+5. Set `AUTOMATION_APPLY=1` in `.env` and run `docker compose up -d`.
+6. Import a new video with speech, and check its subtitle in Stash before you turn on
+   backfill or cleanup.
 
 ## Queue and backfill
 
@@ -54,7 +71,8 @@ library contains Nynorsk speech.
 Before submitting work, the sidecar checks host `MemAvailable` and memory PSI
 `full avg60`. When llama.cpp's private `GET /props` route confirms a loaded
 model, the lower memory threshold applies. An unknown model state uses the
-sleeping-model threshold.
+sleeping-model threshold, and so does a setup without llama.cpp. If the kernel does not
+report memory pressure, only available memory is checked, and the log says so.
 
 ## Extract embedded captions
 

@@ -12,8 +12,16 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Build and test sidecar image
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build and test sidecar image
+            runner: ubuntu-24.04
+          - name: Build and test sidecar image (arm64)
+            runner: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - name: Check out source
@@ -36,18 +44,7 @@ jobs:
           bash "$source_dir/bundle/build-image.sh" stash-automation-sidecar:ci
 
       - name: Run isolated regressions in the image
-        run: |
-          docker run --rm \
-            --network none \
-            --read-only \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m \
-            --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --user 10001:10001 \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/tests,target=/app/tests,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/plugin,target=/app/plugin,readonly" \
-            --entrypoint python \
-            stash-automation-sidecar:ci -m unittest discover -s tests -v
+        run: bash scripts/test-image.sh stash-automation-sidecar:ci
 
   rehearse-rollout:
     name: Rehearse the rollout script

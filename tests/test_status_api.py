@@ -331,6 +331,7 @@ class StatusApiTests(unittest.TestCase):
             observer = Mock(emitters=[Mock()])
             stop = Mock()
             stop.wait.side_effect = [False, True]
+            stop.is_set.return_value = False
             stable = Mock()
             with (self.subTest(server=server),
                   patch.multiple(automation, ROOTS=(self.temp,), SUBTITLES_ENABLED=False, stop=stop, database=Mock(),
