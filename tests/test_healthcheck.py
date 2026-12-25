@@ -46,7 +46,7 @@ class HealthcheckTests(unittest.TestCase):
 
         self.enterContext(patch.multiple(
             automation, ROOTS=(self.root,), SUBTITLES_ENABLED=False, stop=stop,
-            database=Mock(), legacy_cleanup_tasks=Mock(), Observer=Mock(return_value=observer),
+            database=Mock(), legacy_cleanup_tasks=Mock(), release_lost_tasks=Mock(), Observer=Mock(return_value=observer),
             reconcile=Mock(side_effect=lambda db: self.assertFalse(self.path.exists())),
             stable_events=Mock(side_effect=verify_startup), stable_directories=Mock(),
         ))

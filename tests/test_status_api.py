@@ -334,7 +334,7 @@ class StatusApiTests(unittest.TestCase):
             stable = Mock()
             with (self.subTest(server=server),
                   patch.multiple(automation, ROOTS=(self.temp,), SUBTITLES_ENABLED=False, stop=stop, database=Mock(),
-                                 legacy_cleanup_tasks=Mock(), Observer=Mock(return_value=observer), reconcile=Mock(),
+                                 legacy_cleanup_tasks=Mock(), release_lost_tasks=Mock(), Observer=Mock(return_value=observer), reconcile=Mock(),
                                  stable_events=stable, stable_directories=Mock(), schedule_rescan=Mock(),
                                  schedule_maintenance=Mock(), advance=Mock()),
                   patch.object(automation.signal, 'signal'), patch.object(healthcheck, 'Heartbeat'),
