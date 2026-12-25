@@ -46,7 +46,8 @@ jobs:
           persist-credentials: false
 
       - name: Check that the tag matches the version
-        run: grep -Fqx "version: ${TAG#v}" plugin/stash-automation/stash-automation.yml
+        run: |
+          grep -Fqx "version: ${TAG#v}" plugin/stash-automation/stash-automation.yml
 
       - name: Build and test
         run: |
