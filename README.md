@@ -46,7 +46,8 @@ Stash v0.32.1. The image runs on x86_64 and ARM64.
    MEDIA_CONTAINER_PATH=/media/library
    # The Docker network that Stash uses
    STASH_NETWORK=stash
-   # Stash's container name or service name on that network
+   # Stash's container name or service name on that network, and the port Stash uses
+   # inside its container (9999 unless you changed it)
    STASH_URL=http://stash:9999/graphql
    ```
 
@@ -165,7 +166,8 @@ the `v`.
   [forum thread](https://discourse.stashapp.cc/t/watchtower/16357).
 
 This project began as a replacement for FileMonitor, which was complicated to set up
-and use alongside Stash in Docker.
+and use alongside Stash in Docker. A large part of my library is also torrents that I
+keep seeding, so the sidecar never renames or changes the video files.
 
 ## Development
 
