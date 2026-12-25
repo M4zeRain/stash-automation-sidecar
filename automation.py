@@ -30,7 +30,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.11.1'
+VERSION = '4.11.2'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -531,11 +531,29 @@ def recover_task(db, rowid, kind, target, *, charged_attempt=None):
     if db.execute('SELECT status FROM tasks WHERE id=?', (rowid,)).fetchone()[0] == 'pending':
         log.warning('Stash has no record of the %s job for %s; submitting it again', kind, target)
         return
-    if kind in ('generate', 'identify'):  # A pending scene would queue it again straight away.
-        db.execute('UPDATE scenes SET status=? WHERE id=?',
-                   ('phash_missing' if kind == 'generate' else 'attempted', target))
-        db.commit()
+    if kind in ('generate', 'identify'):
+        settle_scene(db, kind, target)
     log.error('Stash lost the %s job for %s several times; giving up', kind, target)
+
+
+def settle_scene(db, kind, target):
+    """Stop working on a new scene. While it is pending, its job is queued again every minute."""
+    db.execute('UPDATE scenes SET status=? WHERE id=?',
+               ('phash_missing' if kind == 'generate' else 'attempted', target))
+    db.commit()
+
+
+def end_scene_job(db, rowid, kind, target, status, jobid):
+    """Someone who cancels a job in Stash wants it to stay cancelled. A failed job gets four tries in all."""
+    if status == 'CANCELLED':
+        update_task(db, rowid, 'cancelled', jobid)
+        log.info('The %s job for scene %s was cancelled in Stash; not submitting it again', kind, target)
+    else:
+        retry_task(db, rowid)
+        if db.execute('SELECT status FROM tasks WHERE id=?', (rowid,)).fetchone()[0] == 'pending':
+            return
+        log.error('The %s job for scene %s failed several times; giving up', kind, target)
+    settle_scene(db, kind, target)
 
 
 def release_lost_tasks(db):
@@ -608,11 +626,13 @@ def advance(db):
                     log.info('Identify attempt completed for scene %s; job completion does not guarantee a match', target)
                 log.info('Finished %s job %s for %s', kind, jobid, target)
         elif result['status'] in ('FAILED', 'CANCELLED'):
+            log.error('%s %s job %s: %s', result['status'].capitalize(), kind, jobid, result.get('error'))
             if kind == 'caption_scan':
                 retry_task(db, rowid)
+            elif kind in ('generate', 'identify'):
+                end_scene_job(db, rowid, kind, target, result['status'], jobid)
             else:
                 update_task(db, rowid, 'failed', jobid)
-            log.error('Failed %s job %s: %s', kind, jobid, result.get('error'))
     if active or db.execute("SELECT 1 FROM tasks WHERE status='running'").fetchone():
         return
     row = next_task(db)
