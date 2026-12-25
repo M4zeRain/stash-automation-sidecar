@@ -29,6 +29,8 @@ RESOURCE_RECHECK_SECONDS = 60
 # Stash can list missing files for a long time. A new path or changed file in Stash ends this wait early.
 MISSING_RECHECK_SECONDS = 600
 AMBIGUOUS_TIMEOUT_RETRY_SECONDS = 18_000
+# Every try measures the speech in a video first, so do not try each minute.
+UNREACHABLE_RECHECK_SECONDS = 300
 MAX_ATTEMPTS = 4
 
 
@@ -156,6 +158,11 @@ class Worker:
             self.defer(job, str(exc), MISSING_RECHECK_SECONDS)
         except (Deferred, subtitle_files.MediaUnavailable) as exc:
             self.defer(job, str(exc), RESOURCE_RECHECK_SECONDS)
+        except subgen_client.SubgenUnreachable as exc:
+            with self.db:
+                subtitle_queue.hold_inference(self.db, time.time() + UNREACHABLE_RECHECK_SECONDS)
+            self.defer(job, str(exc), UNREACHABLE_RECHECK_SECONDS)
+            log.warning('Subgen cannot be reached; trying again in %d minutes', UNREACHABLE_RECHECK_SECONDS // 60)
         except subgen_client.SubtitleSkipped as exc:
             subtitle_queue.settle(self.db, job, now=time.time(), status='skipped',
                                   error=str(exc), skip_reason=exc.reason)

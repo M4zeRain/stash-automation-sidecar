@@ -359,6 +359,9 @@ To make a caption again, use `requeue` with `--file-id`. A video under the cutof
 - If you cancel an identify or generate job for a new scene in Stash, the
   sidecar does not submit it again. If the job fails, the sidecar tries four
   times in all. Identify the scene in Stash yourself if you still want a match.
+- If Subgen cannot be reached, subtitle work that needs it tries again every
+  five minutes and no video uses up an attempt. If a request breaks off after
+  Subgen received it, Subgen may still be working, so the wait is five hours.
 - Stash database backups run synchronously. An `attempted` scene normally
   means Identify finished, and the scene may still need a match. It can also
   mean the job was cancelled or given up. Check the sidecar log for

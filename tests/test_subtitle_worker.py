@@ -3,9 +3,10 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 import os
 import shutil
+import socket
 import subprocess
 import time
 import unittest
@@ -615,6 +616,28 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.job(), ('pending', 1, 'en'))
         self.assertEqual(self.db.execute('SELECT attempts FROM subtitle_jobs WHERE file_id=?', ('2',)).fetchone(), (0,))
 
+    def test_unreachable_subgen_is_tried_again_soon_without_using_up_attempts(self):
+        self.synthetic_video()
+        self.subgen.detect.side_effect = subgen_client.SubgenUnreachable('Subgen cannot be reached')
+        start = time.time()
+        for attempt in range(6):
+            with patch.object(subtitle_worker.time, 'time', return_value=start + attempt * 301):
+                self.worker.run_once()
+                self.worker.run_once()
+        self.assertEqual(self.subgen.detect.call_count, 6)
+        self.assertEqual(self.job(), ('pending', 0, None))
+        self.subgen.detect.side_effect = None
+        with patch.object(subtitle_worker.time, 'time', return_value=start + 6 * 301):
+            self.worker.run_once()
+        self.assertEqual(self.job()[0], 'finished')
+
+    def test_subgen_that_goes_away_while_confirming_language_is_not_ignored(self):
+        self.long_video()
+        self.subgen.detect.side_effect = ['nn', subgen_client.SubgenUnreachable('Subgen cannot be reached')]
+        self.worker.run_once()
+        self.assertEqual(self.job(), ('pending', 0, None))
+        self.subgen.english.assert_not_called()
+
     def test_stability_waits_for_a_second_observation(self):
         self.video.write_bytes(b'fixture video')
         self.discover()
@@ -956,6 +979,32 @@ class SubgenClientTests(unittest.TestCase):
             http.post.return_value = response(b'{"status":"timeout"}', 'application/json')
             with self.assertRaises(subgen_client.SubgenTimeout):
                 client.english(audio, 'fr')
+
+    def test_only_a_request_that_was_never_sent_counts_as_unreachable(self):
+        with (TemporaryDirectory() as temp, socket.create_server(('127.0.0.1', 0)) as server,
+              requests.Session() as http):
+            http.trust_env = False
+            audio = Path(temp) / 'sample.wav'
+            audio.write_bytes(b'sample')
+            client = subgen_client.Subgen(http, f'http://127.0.0.1:{server.getsockname()[1]}', 5)
+
+            def hang_up():
+                connection, _ = server.accept()
+                connection.recv(64)
+                connection.close()
+
+            thread = Thread(target=hang_up)
+            thread.start()
+            with self.assertRaises(subgen_client.SubgenTimeout) as interrupted:
+                client.detect(audio)
+            self.assertNotIsInstance(interrupted.exception, subgen_client.SubgenUnreachable)
+            thread.join()
+            server.close()
+            with self.assertRaises(subgen_client.SubgenUnreachable):
+                client.detect(audio)
+            http.post = Mock(side_effect=requests.ConnectTimeout())
+            with self.assertRaises(subgen_client.SubgenUnreachable):
+                client.detect(audio)
 
     def test_srt_validation_and_audio_offset(self):
         self.assertIn(b'00:00:01,350 --> 00:00:02,250', subgen_client.normalize_srt(SRT, 1.25))
