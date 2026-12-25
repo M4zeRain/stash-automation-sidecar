@@ -9,7 +9,7 @@ Read the log with `docker compose logs --tail 20 stash-automation`.
 | --- | --- |
 | `Cannot read the Stash API key` | Check that `secrets/stash_api_key` exists next to `compose.yml`. |
 | `Stash rejected the API key` | Copy the key again from **Settings > Security** in Stash. |
-| `Cannot reach Stash` | Check `STASH_URL` and `STASH_NETWORK` in `.env`. Use Stash's container name, not `localhost`. |
+| `Cannot reach Stash` | Check `STASH_URL` and `STASH_NETWORK` in `.env`. Use Stash's container name, not `localhost`, and the port Stash uses inside its container, not a different one published on the host. |
 | `is not the Stash GraphQL API` | End `STASH_URL` with `/graphql`. |
 | `is not in the Stash library` | Set `MEDIA_CONTAINER_PATH` to the path that Stash uses inside its container. The message lists the paths in Stash's library. |
 | `Stash has no default Identify sources` | In Stash, turn on **Advanced mode** in **Settings**, open **Tasks > Identify…**, choose your sources, and select **Set as default**. |

@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone, timedelta
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
@@ -162,6 +163,14 @@ def explain(error):
     if status is not None:
         return f'Stash answered with HTTP {status}'
     if isinstance(error, (requests.ConnectionError, requests.Timeout)):
+        address = urlsplit(URL)
+        if 'NameResolutionError' in str(error):
+            return (f'Cannot reach Stash at {URL}: no container named {address.hostname} was found. Check the name '
+                    'in STASH_URL, and that both containers share a Docker network')
+        if 'Connection refused' in str(error):
+            port = address.port or (443 if address.scheme == 'https' else 80)
+            return (f'Cannot reach Stash at {URL}: nothing answers on port {port}. Check that Stash has started, and '
+                    'that STASH_URL has the port Stash uses inside its container')
         return (f'Cannot reach Stash at {URL}. Check that Stash is running, that STASH_URL is right, '
                 'and that both containers share a Docker network')
     return None

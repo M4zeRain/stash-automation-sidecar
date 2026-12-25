@@ -1,4 +1,5 @@
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -6,6 +7,8 @@ from unittest.mock import Mock, patch
 import requests
 
 import automation
+
+POST = requests.post  # The tests replace it with a mock.
 
 
 def answer(status, body=None):
@@ -50,6 +53,18 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn(str(self.key), self.explained())
         self.key.mkdir()  # Docker creates a directory for a bind mount without a source.
         self.assertIn(str(self.key), self.explained())
+
+    def test_a_wrong_port_and_a_wrong_name_are_told_apart(self):
+        with socket.socket() as closed:
+            closed.bind(('127.0.0.1', 0))  # Bound but not listening, so connections are refused.
+            port = closed.getsockname()[1]
+            for url, expected in ((f'http://127.0.0.1:{port}/graphql', f'nothing answers on port {port}'),
+                                  ('http://stash.invalid:9999/graphql', 'no container named stash.invalid')):
+                with self.subTest(url=url), patch.object(automation, 'URL', url):
+                    self.post.side_effect = POST
+                    explained = self.explained()
+                    self.assertIn(f'Cannot reach Stash at {url}', explained)
+                    self.assertIn(expected, explained)
 
     def test_explanations_never_contain_the_key(self):
         self.post.side_effect = requests.ConnectionError('refused')
