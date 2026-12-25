@@ -125,15 +125,39 @@ the `v`.
 | [Stash plugin](docs/plugin.md) | The queue, scene subtitles, and leftover files |
 | [Operations](docs/operations.md) | Schedules, troubleshooting, and maintenance commands |
 
-## Alternatives
+## How it compares
 
-[Watchtower](https://github.com/kmarsh2311/watchtower) is a Stash plugin with
-its own interface for watching folders, reviewing moved files, renaming, and
-filing. It may suit you better if you want to manage your library from within
-Stash. This sidecar runs unattended in its own container and focuses on scan
-and identification queues, scheduled maintenance, and generated subtitles.
-See the [Watchtower forum thread](https://discourse.stashapp.cc/t/watchtower/16357)
-for setup help and discussion.
+| | This sidecar | [Watchtower](https://github.com/kmarsh2311/watchtower) | [FileMonitor](https://github.com/stashapp/CommunityScripts/tree/main/plugins/FileMonitor) | Stash alone |
+| --- | --- | --- | --- | --- |
+| Finds new files by | File events | File events | File events | Scans that you start |
+| Install | Container, plus an optional plugin | Plugin only | Plugin and Python packages | Nothing |
+| Stash in Docker | Made for it | See its documentation | Runs on the host, outside the container | Yes |
+| Identifies new scenes | Yes | No such feature listed | No such feature listed | When you start it |
+| Creates subtitles | Yes, with Subgen | No | No | No |
+| Renames and files videos | No | Yes | No | No |
+
+**Where it is strong**
+
+- **Little work while nothing happens.** Linux reports file changes through inotify, so
+  the sidecar does not keep searching your folders. It scans only the folder that changed,
+  plus a full catch-up scan every six hours that you can
+  [adjust](docs/configuration.md).
+- **Runs by itself.** Docker starts it again after a restart, and its queue is kept.
+- **Separate from Stash.** It installs nothing in the Stash container, apart from the
+  optional plugin.
+
+**Where it is weak**
+
+- **It needs Docker on Linux.** That is convenient if Stash already runs in Docker, and
+  extra work if it does not.
+- **There are two parts.** You set up a container and then the plugin. Watchtower needs
+  only a plugin.
+- **It does not rename or file videos.** Choose Watchtower if you want that, or if you want to
+  manage your library from within Stash. See its
+  [forum thread](https://discourse.stashapp.cc/t/watchtower/16357).
+
+This project began as a replacement for FileMonitor, which was complicated to set up
+and use alongside Stash in Docker.
 
 ## Development
 

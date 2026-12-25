@@ -56,6 +56,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check the workflow files
+        run: pipx run --spec actionlint-py==1.7.12.25 actionlint
+
       - name: Check the shell scripts
         run: shellcheck scripts/*.sh
 
