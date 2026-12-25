@@ -139,7 +139,7 @@ class StatusApiTests(unittest.TestCase):
 
     def test_leftover_folders_are_listed_and_managed(self):
         folder = self.add_folder('ž' * 80)
-        with patch.object(folder_review, 'QUIET_SECONDS', 0):
+        with patch.object(self.server.folders, 'wait', 0):
             self.assertEqual(self.request('/v1/status')[1]['folders'], {'review': 1, 'kept': 0})
             status, body = self.request('/v1/folders?view=review&limit=10')
             shown, = body['folders']
@@ -155,6 +155,18 @@ class StatusApiTests(unittest.TestCase):
             status, body = self.post({**choice, 'action': 'delete'}, path='/v1/folders')
             self.assertEqual((status, body['removed'], body['folder_removed'], body['counts']),
                              (200, 1, True, {'review': 0, 'kept': 0}))
+        self.assertFalse(folder.exists())
+
+    def test_a_folder_can_be_deleted_without_waiting(self):
+        folder = self.add_folder()
+        shown, = self.request('/v1/folders?view=review')[1]['folders']
+        self.assertEqual(shown['reason'], 'changed_recently')
+        choice = {'path': shown['path'], 'fingerprint': shown['fingerprint'], 'action': 'delete'}
+        for refused in ({}, {'skip_wait': False}):
+            self.assertEqual(self.post({**choice, **refused}, path='/v1/folders'), (409, {'error': 'changed_recently'}))
+        self.assertEqual(self.post({**choice, 'skip_wait': 'yes'}, path='/v1/folders'), (400, {'error': 'bad_request'}))
+        self.assertTrue(folder.exists())
+        self.assertEqual(self.post({**choice, 'skip_wait': True}, path='/v1/folders')[1]['removed'], 1)
         self.assertFalse(folder.exists())
 
     def test_folder_requests_that_are_refused(self):

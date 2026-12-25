@@ -73,7 +73,7 @@
     request_waiting: "a change to its subtitle is waiting",
     not_listed: "it is no longer in this list",
     folder_changed: "its files changed, so check them again",
-    changed_recently: "something in it changed less than an hour ago",
+    changed_recently: "something in it changed recently",
     location_not_allowed: "deleting is not allowed in this location",
     too_many_files: "it has too many files",
     storage_unavailable: "the media storage is not available",
@@ -519,19 +519,22 @@
     const files = count(folder.file_count, "file");
     const more = folder.file_count - folder.files.length;
     const id = `stash-automation-folder-${folder.fingerprint}`;
+    const early = folder.reason === "changed_recently";
+    const deletable = folder.delete || early;
     const button = (label, onClick, extra) =>
       h(Button, { size: "sm", variant: "secondary", "aria-label": `${label}: ${name}`, onClick, ...extra }, label);
     const buttons = () => {
       if (folder.reason === "changes_off" || !folder.fingerprint) return null;
       if (folder.kept) return h("div", { className: "stash-automation-actions" }, button("Show again", () => act(folder, "show")));
-      if (!confirming || !folder.delete) {
+      if (!confirming || !deletable) {
         return h("div", { className: "stash-automation-actions" }, button("Keep", () => act(folder, "keep")),
-          folder.delete && button(`Delete ${files}`, () => setConfirming(true), { ref: remove }));
+          deletable && button(early ? "Delete now" : `Delete ${files}`, () => setConfirming(true), { ref: remove }));
       }
       return h("div", { ref: question, tabIndex: -1, className: "stash-automation-confirm", role: "group", "aria-labelledby": id },
-        h("p", { id }, `Delete ${files} and the folder "${name}"? This cannot be undone.`),
+        h("p", { id }, early && "This folder changed recently, so check that nothing is still being downloaded to it. ",
+          `Delete ${files} and the folder "${name}"? This cannot be undone.`),
         h("div", { className: "stash-automation-actions" },
-          button("Delete", () => act(folder, "delete"), { variant: "danger" }),
+          button("Delete", () => act(folder, "delete", early), { variant: "danger" }),
           button("Cancel", () => {
             declined.current = true;
             setConfirming(false);
@@ -603,12 +606,12 @@
       };
     }, [view, page, version, changed.count]);
 
-    async function act(folder, action) {
+    async function act(folder, action, early) {
       if (busy.current) return;
       busy.current = true;
       outcome.current?.focus({ preventScroll: true });
       const { path, fingerprint } = folder;
-      const done = await changeQueue({ operation: "folder", path, fingerprint, action });
+      const done = await changeQueue({ operation: "folder", path, fingerprint, action, ...(early && { skip_wait: true }) });
       busy.current = false;
       setChanged((previous) => ({ count: previous.count + 1, ...describeFolderChange(action, fileName(path), done) }));
     }
