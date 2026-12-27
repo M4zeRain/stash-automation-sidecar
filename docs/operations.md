@@ -415,7 +415,12 @@ To make a caption again, use `requeue` with `--file-id`. A video under the cutof
 - If Subgen cannot be reached, subtitle work that needs it tries again every
   five minutes and no video uses up an attempt. If a request breaks off after
   Subgen received it, Subgen may still be working, so the wait is five hours.
-- Stash database backups run synchronously. An `attempted` scene normally
+- If a database backup fails, the sidecar tries again after 15 minutes and once
+  more after an hour, then waits for the next scheduled time. Other work goes on.
+  Check the free space and permissions of the backup directory set in Stash. A
+  failed backup can leave a copy named like `stash-go.sqlite.86.20261227_010000`
+  beside the Stash database. Delete such copies, but not the database itself.
+- An `attempted` scene normally
   means Identify finished, and the scene may still need a match. It can also
   mean the job was cancelled or given up. Check the sidecar log for
   `cancelled in Stash` or `giving up`.

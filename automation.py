@@ -31,7 +31,7 @@ import subtitle_files
 import subtitle_moves
 import subtitle_worker
 
-VERSION = '4.14'
+VERSION = '4.14.1'
 MAINTENANCE_TARGETS = {
     'backup': 'database',
     'scan_roots': 'roots',
@@ -108,6 +108,7 @@ RECONCILE = 60
 STARTUP_RETRY = 15
 FULL_SCAN_INTERVAL = int(os.getenv('AUTOMATION_RESCAN_SECONDS', '21600'))
 CLEAN_DELAY = 300
+BACKUP_RETRY_WAITS = (900, 3600)  # Few tries: a failed backup can leave a full copy beside Stash's database.
 log = logging.getLogger('stash-automation')
 identify_warned = False
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -558,6 +559,28 @@ def retry_task(db, rowid, *, charged_attempt=None):
         ''', (charged_attempt, charged_attempt, time.time(), rowid))
 
 
+def back_up_database(db, rowid, attempts):
+    """Unlike mutations that start a job, backupDatabase answers when it is done. The answer is a path, not a job ID."""
+    attempts += 1
+    try:
+        gql(BACKUP, {'input': {'download': False, 'includeBlobs': False}})
+    except requests.Timeout:
+        update_task(db, rowid, 'failed', None, attempts)
+        log.error('Stash did not finish the database backup in time. It may still be writing it, so the backup is not '
+                  'repeated before its next scheduled time')
+        return
+    except (RuntimeError, requests.RequestException) as error:
+        retry = attempts <= len(BACKUP_RETRY_WAITS)
+        update_task(db, rowid, 'pending' if retry else 'failed', None, attempts)
+        log.error('Stash database backup failed: %s. Check the free space and permissions of the backup directory set in '
+                  'Stash, and delete unfinished copies beside the Stash database. %s', error,
+                  f'Trying again in {BACKUP_RETRY_WAITS[attempts - 1] // 60} minutes' if retry
+                  else 'Giving up until the next scheduled backup')
+        return
+    update_task(db, rowid, 'finished', None, attempts)
+    log.info('Stash database backup completed (stored in Stash-configured backup directory)')
+
+
 def recover_task(db, rowid, kind, target, *, charged_attempt=None):
     """Stash lost track of a job, usually because it restarted. Submit it again, up to four times in all."""
     if kind not in ('scan', 'caption_scan', 'clean', 'generate', 'identify'):
@@ -635,7 +658,7 @@ def next_task(db, *, identify=True):
             WHEN 'caption_scan' THEN 5 ELSE 4 END,updated_at
     ''', (SUBTITLES_ENABLED and APPLY, time.time())).fetchall()
     for row in rows:
-        _, kind, target, _, updated = row
+        _, kind, target, attempts, updated = row
         if kind == 'identify' and not identify:
             continue
         if kind in ('generate', 'identify'):
@@ -643,6 +666,8 @@ def next_task(db, *, identify=True):
             if not scene or not file_stable(scene[0]):
                 continue
         elif kind == 'clean' and CLEAN_MODE != 'off' and time.time() - updated < CLEAN_DELAY:
+            continue
+        elif kind == 'backup' and attempts and time.time() - updated < BACKUP_RETRY_WAITS[attempts - 1]:
             continue
         return row
     return None
@@ -787,11 +812,7 @@ def advance(db):
     elif kind == 'optimize':
         jobid = gql(OPTIMIZE)['optimiseDatabase']
     elif kind == 'backup':
-        # Unlike job-producing mutations, backupDatabase runs synchronously.
-        # The returned string is a path/download URL, not a job ID.
-        gql(BACKUP, {'input': {'download': False, 'includeBlobs': False}})
-        update_task(db, rowid, 'finished', None, attempts + 1)
-        log.info('Stash database backup completed (stored in Stash-configured backup directory)')
+        back_up_database(db, rowid, attempts)
         return
     else:
         raise RuntimeError(f'Unexpected task kind: {kind}')
